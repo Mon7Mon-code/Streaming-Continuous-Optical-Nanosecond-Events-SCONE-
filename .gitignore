@@ -1,0 +1,35 @@
+# --- Lab data: NEVER commit recordings, libraries or databases ---
+*.cine
+*.cih
+*.mraw
+data/
+library/
+SCONE-library/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.part
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.env
+
+# --- Tools ---
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
