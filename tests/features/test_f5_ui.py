@@ -1,6 +1,6 @@
 """F5 User interface: acceptance tests (pytest-qt, offscreen).
 
-Owner: TBD. Remove the skip mark from each test as you make it pass. Build the UI against
+Owner: Polina. Build the UI against
 the fakes (``build_fake_backend``) so these tests need no real feature.
 """
 
@@ -16,9 +16,14 @@ from scone.config import AppConfig
 from scone.fields import EXPERIMENT_FIELDS, FieldKind
 from scone.models import IssueSeverity, RecordingStatus, SearchQuery
 from scone.ui.experiment_form import INVALID_STYLE, ExperimentForm
+from scone.ui.library_tab import (
+    COLUMNS,
+    COMPLETE_TEXT,
+    INCOMPLETE_COLOUR,
+    INCOMPLETE_TEXT,
+    STATUS_COLUMN,
+)
 from scone.ui.main_window import MainWindow
-
-SKIP = "F5 not implemented"
 
 
 @pytest.fixture
@@ -248,19 +253,75 @@ def test_failed_check_is_shown_and_cannot_be_imported(window, qtbot, make_cine_f
     assert preview is not None and not preview.can_import
 
 
-@pytest.mark.skip(reason=SKIP)
+def _library_rows(qtbot, window, count):
+    tab = window.library_tab
+    qtbot.waitUntil(lambda: tab.table.rowCount() == count, timeout=5000)
+    window.workers.wait_for_done(5000)
+    return [tab.row_recording(row) for row in range(tab.table.rowCount())]
+
+
 def test_library_lists_records_and_flags_incomplete(window, qtbot):
     window.library_tab.apply_search(SearchQuery())
-    # TODO(F5): assert the table has 2 rows (fake backend) and that the row whose status is
-    # RecordingStatus.DETAILS_INCOMPLETE is visibly flagged (icon, colour or text).
-    pytest.fail(f"F5: assert {RecordingStatus.DETAILS_INCOMPLETE.value} rows are flagged")
+    rows = _library_rows(qtbot, window, 2)
+    tab = window.library_tab
+    status_column = STATUS_COLUMN
+    for row, recording in enumerate(rows):
+        status = tab.table.item(row, status_column).text()
+        if recording.status == RecordingStatus.DETAILS_INCOMPLETE:
+            assert status == INCOMPLETE_TEXT
+            assert tab.table.item(row, 0).background().color() == INCOMPLETE_COLOUR
+        else:
+            assert status == COMPLETE_TEXT
+    assert "1 with details missing" in tab.count_label.text()
 
 
-@pytest.mark.skip(reason=SKIP)
+def test_library_shows_newest_first_and_numbers_readably(window, qtbot):
+    window.library_tab.apply_search(SearchQuery())
+    rows = _library_rows(qtbot, window, 2)
+    assert rows[0].imported_at_utc >= rows[1].imported_at_utc
+    texts = [window.library_tab.table.item(0, c).text() for c in range(len(COLUMNS))]
+    assert "180,000" in texts
+
+
 def test_library_search_filters_rows(window, qtbot):
     window.library_tab.apply_search(SearchQuery(text="another_test"))
-    # TODO(F5): assert exactly 1 row is shown.
-    pytest.fail("F5: assert the table shows one row")
+    (recording,) = _library_rows(qtbot, window, 1)
+    assert "another_test" in recording.original_filename
+
+
+def test_library_filters_build_the_query(window, qtbot):
+    tab = window.library_tab
+    tab.search_box.setText("sono")
+    tab.status_combo.setCurrentIndex(2)
+    tab.range_field.setCurrentIndex(tab.range_field.findData("pressure_kpa"))
+    tab.range_min.setText("100")
+    tab.range_max.setText("1000,5")
+    query = tab.build_query()
+    assert query.text == "sono"
+    assert query.status == RecordingStatus.DETAILS_INCOMPLETE
+    assert query.ranges[0].field == "pressure_kpa"
+    assert (query.ranges[0].minimum, query.ranges[0].maximum) == (100.0, 1000.5)
+
+
+def test_library_bad_range_gives_a_message_not_a_crash(window, qtbot):
+    tab = window.library_tab
+    tab.range_field.setCurrentIndex(tab.range_field.findData("pressure_kpa"))
+    tab.range_min.setText("500")
+    tab.range_max.setText("100")
+    with pytest.raises(ValueError, match="minimum is larger"):
+        tab.build_query()
+    tab._search_from_filters()
+    assert "minimum is larger" in window.status_label.text()
+
+
+def test_library_typing_searches_automatically(window, qtbot):
+    tab = window.library_tab
+    tab.apply_search(SearchQuery())
+    _library_rows(qtbot, window, 2)
+    tab.search_box.setText("another_test")
+    _library_rows(qtbot, window, 1)
+    tab.clear_filters()
+    _library_rows(qtbot, window, 2)
 
 
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):

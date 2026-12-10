@@ -44,6 +44,48 @@ ENGLISH = QLocale(QLocale.Language.English, QLocale.Country.UnitedKingdom)
 _NO_DATE = QDate(2000, 1, 1)
 
 
+class OptionalDateEdit(QDateEdit):
+    """A date input that can be empty, in English, whose calendar opens on today's month.
+
+    Args:
+        empty_text: What the box shows while no date is chosen, e.g. "Not set" or "Any".
+    """
+
+    def __init__(self, empty_text: str = "Not set", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setLocale(ENGLISH)
+        self.setCalendarPopup(True)
+        self.calendarWidget().setLocale(ENGLISH)
+        self.calendarWidget().installEventFilter(self)
+        self.setDisplayFormat("yyyy-MM-dd")
+        self.setMinimumDate(_NO_DATE)
+        self.setSpecialValueText(empty_text)
+        self.setDate(_NO_DATE)
+
+    def value(self) -> date | None:
+        """The chosen date, or None if the box is empty."""
+        qdate = self.date()
+        return None if qdate == _NO_DATE else date(qdate.year(), qdate.month(), qdate.day())
+
+    def set_value(self, value: date | None) -> None:
+        """Choose ``value``, or empty the box with None."""
+        self.setDate(QDate(value) if value is not None else _NO_DATE)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt name
+        """When the calendar pops up for an empty box, show today's month, not year 2000.
+
+        Only the page shown changes: the box stays empty until the user picks a day.
+        """
+        if (
+            watched is self.calendarWidget()
+            and event.type() == QEvent.Type.Show
+            and self.value() is None
+        ):
+            today = QDate.currentDate()
+            self.calendarWidget().setCurrentPage(today.year(), today.month())
+        return super().eventFilter(watched, event)
+
+
 def format_camera(camera: CameraMetadata) -> dict[str, str]:
     """Turn camera settings into readable text, one entry per row of the camera panel.
 
@@ -171,16 +213,7 @@ class ExperimentForm(QWidget):
     def _build_input(self, spec: FieldSpec) -> tuple[QWidget, QWidget]:
         """Return (input widget, widget to put in the form row) for one field."""
         if spec.kind == FieldKind.DATE:
-            edit = QDateEdit()
-            edit.setLocale(ENGLISH)
-            edit.setCalendarPopup(True)
-            edit.calendarWidget().setLocale(ENGLISH)
-            # The calendar opens on today's month while the date is still "Not set".
-            edit.calendarWidget().installEventFilter(self)
-            edit.setDisplayFormat("yyyy-MM-dd")
-            edit.setMinimumDate(_NO_DATE)
-            edit.setSpecialValueText("Not set")
-            edit.setDate(_NO_DATE)
+            edit = OptionalDateEdit("Not set")
             edit.dateChanged.connect(self._on_edited)
             today = QPushButton("Today")
             today.setToolTip("Use today's date.")
@@ -221,19 +254,6 @@ class ExperimentForm(QWidget):
         layout.setStretch(0, 1)
         return row
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt name
-        """When a date calendar pops up for an unset date, show today's month, not year 2000.
-
-        Only the page shown changes: the date stays "Not set" until the user picks a day.
-        """
-        if event.type() == QEvent.Type.Show:
-            for widget in self.inputs.values():
-                if isinstance(widget, QDateEdit) and widget.calendarWidget() is watched:
-                    if widget.date() == _NO_DATE:
-                        today = QDate.currentDate()
-                        widget.calendarWidget().setCurrentPage(today.year(), today.month())
-        return super().eventFilter(watched, event)
-
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt method name
         """Show or hide the highlights when the form is enabled or greyed out."""
         super().changeEvent(event)
@@ -269,7 +289,7 @@ class ExperimentForm(QWidget):
                 value = getattr(experiment, spec.name)
                 widget = self.inputs[spec.name]
                 if spec.kind == FieldKind.DATE:
-                    widget.setDate(QDate(value) if value is not None else _NO_DATE)
+                    widget.set_value(value)
                 elif spec.kind == FieldKind.LONG_TEXT:
                     widget.setPlainText(value or "")
                 elif spec.kind == FieldKind.NUMBER:
@@ -288,10 +308,7 @@ class ExperimentForm(QWidget):
         for spec in EXPERIMENT_FIELDS:
             widget = self.inputs[spec.name]
             if spec.kind == FieldKind.DATE:
-                qdate = widget.date()
-                values[spec.name] = (
-                    None if qdate == _NO_DATE else date(qdate.year(), qdate.month(), qdate.day())
-                )
+                values[spec.name] = widget.value()
             elif spec.kind == FieldKind.LONG_TEXT:
                 values[spec.name] = widget.toPlainText().strip()
             elif spec.kind == FieldKind.NUMBER:
