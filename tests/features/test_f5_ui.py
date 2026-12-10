@@ -7,12 +7,13 @@ the fakes (``build_fake_backend``) so these tests need no real feature.
 from __future__ import annotations
 
 import pytest
+from PySide6.QtCore import QDate, QLocale, QPoint, Qt
 
 from scone.app import build_fake_backend
 from scone.config import AppConfig
-from scone.fields import EXPERIMENT_FIELDS
-from scone.models import RecordingStatus, SearchQuery
-from scone.ui.experiment_form import ExperimentForm
+from scone.fields import EXPERIMENT_FIELDS, FieldKind
+from scone.models import IssueSeverity, RecordingStatus, SearchQuery
+from scone.ui.experiment_form import INVALID_STYLE, ExperimentForm
 from scone.ui.main_window import MainWindow
 
 SKIP = "F5 not implemented"
@@ -27,7 +28,6 @@ def window(qtbot, tmp_path):
     return main
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_form_has_one_input_per_field_spec(qtbot):
     form = ExperimentForm()
     qtbot.addWidget(form)
@@ -35,7 +35,6 @@ def test_form_has_one_input_per_field_spec(qtbot):
     assert set(form.inputs) == {spec.name for spec in EXPERIMENT_FIELDS}
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_form_round_trips_experiment(qtbot, complete_experiment):
     form = ExperimentForm()
     qtbot.addWidget(form)
@@ -43,12 +42,103 @@ def test_form_round_trips_experiment(qtbot, complete_experiment):
     assert form.get_experiment() == complete_experiment
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_empty_form_reports_missing_fields_as_warnings(qtbot):
     form = ExperimentForm()
     qtbot.addWidget(form)
     assert form.get_experiment().operator is None
-    assert form.validation_issues()
+    issues = form.validation_issues()
+    assert issues
+    assert all(issue.severity == IssueSeverity.WARNING for issue in issues)
+
+
+def test_form_flags_text_in_a_number_field_as_invalid(qtbot):
+    form = ExperimentForm()
+    qtbot.addWidget(form)
+    number_spec = next(spec for spec in EXPERIMENT_FIELDS if spec.kind == FieldKind.NUMBER)
+    form.inputs[number_spec.name].setText("abc")
+    errors = [i for i in form.validation_issues() if i.severity == IssueSeverity.ERROR]
+    assert [i.detail for i in errors] == [number_spec.name]
+    assert form.inputs[number_spec.name].styleSheet() == INVALID_STYLE
+
+
+def test_date_calendar_is_in_english_whatever_the_system_language(qtbot):
+    QLocale.setDefault(QLocale(QLocale.Language.Russian, QLocale.Country.Russia))
+    try:
+        form = ExperimentForm()
+        qtbot.addWidget(form)
+        date_spec = next(spec for spec in EXPERIMENT_FIELDS if spec.kind == FieldKind.DATE)
+        calendar = form.inputs[date_spec.name].calendarWidget()
+        assert calendar.locale().language() == QLocale.Language.English
+        assert calendar.locale().monthName(1) == "January"
+    finally:
+        QLocale.setDefault(QLocale.c())
+
+
+def test_date_calendar_opens_on_today_but_date_stays_unset(qtbot):
+    form = ExperimentForm()
+    qtbot.addWidget(form)
+    form.show()
+    date_spec = next(spec for spec in EXPERIMENT_FIELDS if spec.kind == FieldKind.DATE)
+    edit = form.inputs[date_spec.name]
+    calendar = edit.calendarWidget()
+    qtbot.mouseClick(edit, Qt.MouseButton.LeftButton, pos=QPoint(edit.width() - 5, 5))
+    qtbot.waitUntil(calendar.isVisible, timeout=2000)
+    today = QDate.currentDate()
+    assert (calendar.yearShown(), calendar.monthShown()) == (today.year(), today.month())
+    assert getattr(form.get_experiment(), date_spec.name) is None
+
+
+def test_form_accepts_a_decimal_comma(qtbot):
+    form = ExperimentForm()
+    qtbot.addWidget(form)
+    number_spec = next(spec for spec in EXPERIMENT_FIELDS if spec.kind == FieldKind.NUMBER)
+    form.inputs[number_spec.name].setText("1,5")
+    assert getattr(form.get_experiment(), number_spec.name) == 1.5
+
+
+def _wait_until_ready(qtbot, tab, count):
+    qtbot.waitUntil(lambda: all(p is not None for p in tab.previews.values()), timeout=5000)
+    assert len(tab.previews) == count
+
+
+def test_each_file_keeps_its_own_details(window, qtbot, make_cine_file, complete_experiment):
+    tab = window.import_tab
+    first, second = make_cine_file("a.cine"), make_cine_file("b.cine")
+    tab.add_files([first, second])
+    _wait_until_ready(qtbot, tab, 2)
+    tab.queue_list.setCurrentRow(0)
+    tab.form.set_experiment(complete_experiment)
+    tab.form.changed.emit()  # what typing does
+    tab.queue_list.setCurrentRow(1)
+    tab.queue_list.setCurrentRow(0)
+    assert tab.form.get_experiment() == complete_experiment
+    assert tab.experiments[first] == complete_experiment
+
+
+def test_next_file_is_prefilled_with_session_details(
+    window, qtbot, make_cine_file, complete_experiment
+):
+    tab = window.import_tab
+    tab.add_files([make_cine_file("a.cine"), make_cine_file("b.cine")])
+    _wait_until_ready(qtbot, tab, 2)
+    tab.queue_list.setCurrentRow(0)
+    tab.form.set_experiment(complete_experiment)
+    tab.form.changed.emit()
+    tab.queue_list.setCurrentRow(1)
+    second = tab.form.get_experiment()
+    for spec in EXPERIMENT_FIELDS:
+        expected = getattr(complete_experiment, spec.name)
+        if spec.kind in (FieldKind.DATE, FieldKind.TEXT):
+            assert getattr(second, spec.name) == expected
+        elif spec.kind == FieldKind.NUMBER:
+            assert getattr(second, spec.name) is None
+
+
+def test_form_is_disabled_for_a_file_that_cannot_be_imported(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    tab.add_files([make_cine_file("notes.txt")])
+    _wait_until_ready(qtbot, tab, 1)
+    assert not tab.form.isEnabled()
 
 
 def test_adding_a_file_shows_its_camera_settings(window, qtbot, make_cine_file):
