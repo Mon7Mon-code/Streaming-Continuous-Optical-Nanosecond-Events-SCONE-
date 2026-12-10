@@ -234,6 +234,12 @@ class ExperimentForm(QWidget):
                         widget.calendarWidget().setCurrentPage(today.year(), today.month())
         return super().eventFilter(watched, event)
 
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt method name
+        """Show or hide the highlights when the form is enabled or greyed out."""
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self.validation_issues()
+
     def _on_edited(self, *_args) -> None:
         if self._loading:
             return
@@ -301,6 +307,11 @@ class ExperimentForm(QWidget):
         """``scone.fields.validate_experiment(self.get_experiment())``, also highlighting the
         offending inputs: missing required fields in amber, invalid values in red."""
         issues = validate_experiment(self.get_experiment())
+        if not self.isEnabled():  # greyed out (no file, or one that cannot be imported)
+            for widget in self.inputs.values():
+                widget.setStyleSheet("")
+            self.issues_label.setText("")
+            return issues
         styles = {name: "" for name in self.inputs}
         for issue in issues:
             if issue.detail in styles:

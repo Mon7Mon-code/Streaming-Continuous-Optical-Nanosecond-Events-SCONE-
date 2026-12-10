@@ -6,6 +6,8 @@ the fakes (``build_fake_backend``) so these tests need no real feature.
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 from PySide6.QtCore import QDate, QLocale, QPoint, Qt
 
@@ -139,6 +141,7 @@ def test_form_is_disabled_for_a_file_that_cannot_be_imported(window, qtbot, make
     tab.add_files([make_cine_file("notes.txt")])
     _wait_until_ready(qtbot, tab, 1)
     assert not tab.form.isEnabled()
+    assert tab.form.issues_label.text() == "", "no 'missing details' nagging for a bad file"
 
 
 def test_adding_a_file_shows_its_camera_settings(window, qtbot, make_cine_file):
@@ -164,12 +167,77 @@ def test_same_file_is_not_queued_twice(window, qtbot, make_cine_file):
     window.workers.wait_for_done(5000)
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_import_shows_success_in_status_bar(window, qtbot, make_cine_file, complete_experiment):
-    window.import_tab.add_files([make_cine_file()])
-    # TODO(F5): fill the form with complete_experiment before starting the queue.
-    window.import_tab.start_queue()
+    tab = window.import_tab
+    tab.add_files([make_cine_file()])
+    _wait_until_ready(qtbot, tab, 1)
+    tab.form.set_experiment(complete_experiment)
+    tab.form.changed.emit()
+    tab.start_queue()
     qtbot.waitUntil(lambda: "imported as" in window.status_label.text(), timeout=5000)
+    assert tab.results_list.count() == 1
+    assert tab.results_list.item(0).text().startswith("✓")
+    assert tab.queue_list.count() == 0, "imported files leave the queue"
+    assert not tab.importing and tab.add_button.isEnabled()
+
+
+def test_import_with_missing_details_is_flagged(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    tab.add_files([make_cine_file()])
+    _wait_until_ready(qtbot, tab, 1)
+    tab.start_queue()
+    qtbot.waitUntil(lambda: tab.results_list.count() == 1, timeout=5000)
+    result = tab.results_list.item(0).text()
+    assert result.startswith("!") and "missing" in result
+    assert "Library tab" in window.status_label.text()
+
+
+def test_invalid_details_block_the_import(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    tab.add_files([make_cine_file()])
+    _wait_until_ready(qtbot, tab, 1)
+    number_spec = next(spec for spec in EXPERIMENT_FIELDS if spec.kind == FieldKind.NUMBER)
+    tab.form.inputs[number_spec.name].setText("abc")
+    tab.start_queue()
+    assert not tab.importing
+    assert "Please fix" in window.status_label.text()
+    assert tab.queue_list.count() == 1
+
+
+def test_import_button_waits_for_checks(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    assert not tab.import_button.isEnabled()
+    tab.add_files([make_cine_file()])
+    assert not tab.import_button.isEnabled()
+    _wait_until_ready(qtbot, tab, 1)
+    assert tab.import_button.isEnabled()
+
+
+def test_cancel_still_reports_files_imported_before_it(window, qtbot, make_cine_file, monkeypatch):
+    tab = window.import_tab
+    tab.add_files([make_cine_file("a.cine"), make_cine_file("b.cine")])
+    _wait_until_ready(qtbot, tab, 2)
+    service = tab.import_service
+    real_commit = service.commit
+    cancel_pressed = threading.Event()
+
+    def slow_queue(items, progress=None, cancel=None):
+        outcomes = [real_commit(*items[0])]  # the first file finishes...
+        cancel_pressed.wait(5)  # ...then the user presses Cancel
+        outcomes.append(real_commit(*items[1], cancel=cancel))
+        return outcomes
+
+    monkeypatch.setattr(service, "commit_queue", slow_queue)
+    tab.start_queue()
+    assert tab.importing and tab.cancel_button.isEnabled()
+    tab.cancel_import()
+    cancel_pressed.set()
+    qtbot.waitUntil(lambda: not tab.importing, timeout=5000)
+    assert "cancelled" in window.status_label.text().lower()
+    assert "1 of 2" in window.status_label.text()
+    texts = [tab.results_list.item(i).text() for i in range(tab.results_list.count())]
+    assert texts[0].startswith("!") and texts[1].startswith("✗")
+    assert tab.queue_list.count() == 1, "the cancelled file stays in the queue"
 
 
 def test_failed_check_is_shown_and_cannot_be_imported(window, qtbot, make_cine_file):

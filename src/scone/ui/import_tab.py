@@ -20,16 +20,24 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
-from scone.fields import EXPERIMENT_FIELDS, FieldKind
-from scone.models import ExperimentMetadata, IssueSeverity
+from scone.fields import EXPERIMENT_FIELDS, FieldKind, validate_experiment
+from scone.models import (
+    ExperimentMetadata,
+    IssueCode,
+    IssueSeverity,
+    RecordingStatus,
+    ValidationIssue,
+    ValidationResult,
+)
 from scone.services import ImportOutcome, ImportPreview, ImportService
 from scone.ui.experiment_form import ExperimentForm
-from scone.ui.workers import WorkerRunner
+from scone.ui.workers import Worker, WorkerRunner
 
 #: ``show_status(message, ok)`` -- see MainWindow.show_status.
 StatusReporter = Callable[[str, bool | None], None]
@@ -37,6 +45,10 @@ StatusReporter = Callable[[str, bool | None], None]
 #: Colours for the queue list (same green and red as the status bar).
 OK_COLOUR = QColor("#1b7a1b")
 ERROR_COLOUR = QColor("#b00020")
+WARNING_COLOUR = QColor("#8a6100")
+
+#: The progress bar counts in steps of 0.1 % (file sizes are too big for a Qt int).
+PROGRESS_STEPS = 1000
 
 #: Item data role where each queue row keeps its file path.
 PATH_ROLE = Qt.ItemDataRole.UserRole
@@ -101,6 +113,10 @@ class ImportTab(QWidget):
         self._form_path: Path | None = None
         #: Details of the file edited last, used to pre-fill the next file.
         self._last_details = ExperimentMetadata()
+        #: The running import, so Cancel can stop it (None when nothing is importing).
+        self._import_worker: Worker | None = None
+        #: Results of the running import, kept even if the user cancels (see start_queue).
+        self._queue_outcomes: list[ImportOutcome] | None = None
 
         # Left side: the queue of files.
         self.add_button = QPushButton("Add files…")
@@ -113,6 +129,38 @@ class ImportTab(QWidget):
         queue_layout = QVBoxLayout(queue_box)
         queue_layout.addWidget(self.add_button)
         queue_layout.addWidget(self.queue_list)
+
+        # Importing: button, progress and Cancel.
+        self.import_button = QPushButton("Import all")
+        self.import_button.setToolTip("Copy every file that passed its checks into the library.")
+        self.import_button.setEnabled(False)
+        self.import_button.clicked.connect(self.start_queue)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, PROGRESS_STEPS)
+        self.progress_bar.setValue(0)
+        self.progress_label = QLabel("")
+        self.progress_label.setWordWrap(True)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setToolTip("Stop after the current step. Finished files stay imported.")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel_import)
+        progress_row = QHBoxLayout()
+        progress_row.addWidget(self.progress_bar, 1)
+        progress_row.addWidget(self.cancel_button)
+        queue_layout.addWidget(self.import_button)
+        queue_layout.addLayout(progress_row)
+        queue_layout.addWidget(self.progress_label)
+
+        # Results: one green, amber or red line per imported file.
+        self.results_list = QListWidget()
+        self.results_list.setWordWrap(True)
+        results_box = QGroupBox("Results")
+        results_layout = QVBoxLayout(results_box)
+        results_layout.addWidget(self.results_list)
+
+        left_layout = QVBoxLayout()
+        left_layout.addWidget(queue_box, 3)
+        left_layout.addWidget(results_box, 2)
 
         # Right side: the selected file's check result, camera settings and details form.
         self.check_label = QLabel("Add files to start.")
@@ -129,7 +177,7 @@ class ImportTab(QWidget):
         details_layout.addStretch(1)
 
         layout = QHBoxLayout(self)
-        layout.addWidget(queue_box, 1)
+        layout.addLayout(left_layout, 1)
         layout.addLayout(details_layout, 2)
 
     # ----------------------------------------------------------------------------------
@@ -173,6 +221,7 @@ class ImportTab(QWidget):
             )
         if self.queue_list.currentItem() is None and self.queue_list.count():
             self.queue_list.setCurrentRow(0)
+        self._update_buttons()
 
     def _on_prepared(self, preview: ImportPreview) -> None:
         """A background check finished: update the file's row and the status bar."""
@@ -192,14 +241,21 @@ class ImportTab(QWidget):
             self.show_status(f"{path.name} cannot be imported. {reason}", False)
         if self.queue_list.currentItem() is item:
             self.show_preview(preview)
+        self._update_buttons()
 
     def _on_prepare_failed(self, path: Path, message: str) -> None:
         """The check itself crashed (should not happen: ``prepare`` never raises)."""
         item = self._items.get(path)
-        if item is not None:
-            item.setText(f"{path.name}: Cannot be imported")
-            item.setForeground(QBrush(ERROR_COLOUR))
+        if item is None:
+            return
+        issue = ValidationIssue(IssueCode.UNEXPECTED, message)
+        self.previews[path] = ImportPreview(
+            path=path, validation=ValidationResult(path=path, issues=(issue,)), issues=(issue,)
+        )
+        item.setText(f"{path.name}: Cannot be imported")
+        item.setForeground(QBrush(ERROR_COLOUR))
         self.show_status(f"{path.name} could not be checked. {message}", False)
+        self._update_buttons()
 
     # ----------------------------------------------------------------------------------
     # Showing the selected file
@@ -262,8 +318,39 @@ class ImportTab(QWidget):
             self.form.setEnabled(False)
 
     # ----------------------------------------------------------------------------------
-    # Importing (next piece)
+    # Importing
     # ----------------------------------------------------------------------------------
+
+    @property
+    def importing(self) -> bool:
+        """True while an import is running."""
+        return self._import_worker is not None
+
+    def _still_checking(self) -> list[Path]:
+        return [path for path, preview in self.previews.items() if preview is None]
+
+    def _importable(self) -> list[ImportPreview]:
+        """Queued files that passed their checks, in queue order."""
+        return [p for p in self.previews.values() if p is not None and p.can_import]
+
+    def _update_buttons(self) -> None:
+        busy = self.importing
+        self.add_button.setEnabled(not busy)
+        self.queue_list.setEnabled(not busy)
+        self.cancel_button.setEnabled(busy)
+        ready = bool(self._importable()) and not self._still_checking()
+        self.import_button.setEnabled(ready and not busy)
+        if self._still_checking():
+            self.import_button.setToolTip("Wait until every file has been checked.")
+        else:
+            self.import_button.setToolTip(
+                "Copy every file that passed its checks into the library."
+            )
+
+    def _select(self, path: Path) -> None:
+        item = self._items.get(path)
+        if item is not None:
+            self.queue_list.setCurrentItem(item)
 
     def start_queue(self) -> None:
         """Import every valid queued file with its experiment details (commit_queue in a Worker).
@@ -271,11 +358,168 @@ class ImportTab(QWidget):
         Acceptance criteria: progress bar and current-file message update live; Cancel stops
         after the current chunk; the UI never freezes.
         """
-        raise NotImplementedError("F5: coming in the next piece")
+        if self.importing:
+            return
+        self._save_form()
+        checking = self._still_checking()
+        if checking:
+            self.show_status(f"Please wait: {checking[0].name} is still being checked.", None)
+            return
+        previews = self._importable()
+        if not previews:
+            self.show_status("There is nothing to import. Add .cine files first.", False)
+            return
+
+        items: list[tuple[ImportPreview, ExperimentMetadata]] = []
+        for preview in previews:
+            details = self.experiments.get(preview.path)
+            if details is None:  # never opened: same start as if the user had clicked it
+                details = session_details(self._last_details)
+            # Wrong values (e.g. text in a number field) would make the import fail: ask first.
+            errors = [i for i in validate_experiment(details) if i.severity == IssueSeverity.ERROR]
+            if errors:
+                self._select(preview.path)
+                self.show_status(
+                    f"Please fix the details of {preview.path.name} first. {errors[0].message}",
+                    False,
+                )
+                return
+            items.append((preview, details))
+
+        self._queue_outcomes = None
+
+        def work(progress, cancel):
+            outcomes = self.import_service.commit_queue(items, progress, cancel)
+            # Kept here too: if the user cancels, the Worker reports "cancelled" without the
+            # result, but files imported before the cancel must still be shown.
+            self._queue_outcomes = outcomes
+            return outcomes
+
+        self.progress_bar.setValue(0)
+        self.progress_label.setText("Starting…")
+        self.form.setEnabled(False)
+        self.show_status(f"Importing {len(items)} file(s)…", None)
+        self._import_worker = self.workers.start(
+            work,
+            on_finished=self._on_queue_finished,
+            on_failed=self._on_queue_failed,
+            on_progress=self._on_progress,
+            on_cancelled=self._on_queue_cancelled,
+        )
+        self._update_buttons()
+
+    def cancel_import(self) -> None:
+        """Ask the running import to stop after its current step."""
+        if self._import_worker is None:
+            return
+        self._import_worker.cancel()
+        self.cancel_button.setEnabled(False)
+        self.progress_label.setText("Cancelling after the current step…")
+        self.show_status("Cancelling the import…", None)
+
+    def _on_progress(self, done: int, total: int, message: str) -> None:
+        if total > 0:
+            self.progress_bar.setRange(0, PROGRESS_STEPS)
+            self.progress_bar.setValue(min(PROGRESS_STEPS, done * PROGRESS_STEPS // total))
+        else:  # unknown length: show a moving "busy" bar
+            self.progress_bar.setRange(0, 0)
+        self.progress_label.setText(message)
+        self.show_status(message, None)
+
+    def _import_done(self) -> None:
+        self._import_worker = None
+        self.progress_bar.setRange(0, PROGRESS_STEPS)
+        self._update_buttons()
+        self._on_selection_changed(self.queue_list.currentItem())
+
+    def _on_queue_finished(self, outcomes: list[ImportOutcome]) -> None:
+        self._import_done()
+        self.progress_bar.setValue(PROGRESS_STEPS)
+        self.progress_label.setText("Import finished.")
+        self.show_outcomes(outcomes)
+
+    def _on_queue_cancelled(self) -> None:
+        self._import_done()
+        self.progress_bar.setValue(0)
+        self.progress_label.setText("Import cancelled.")
+        outcomes = self._queue_outcomes
+        if outcomes:
+            self.show_outcomes(outcomes)
+            imported = sum(1 for o in outcomes if o.success)
+            self.show_status(
+                f"Import cancelled. {imported} of {len(outcomes)} file(s) were imported "
+                "before you cancelled; the rest were not.",
+                False,
+            )
+        else:
+            self.show_status("Import cancelled. No files were imported.", False)
+
+    def _on_queue_failed(self, message: str) -> None:
+        """Should not happen (commit_queue never raises), but never hide a failure."""
+        self._import_done()
+        self.progress_bar.setValue(0)
+        self.progress_label.setText("Import failed.")
+        self.show_status(f"The import failed. {message}", False)
+
+    def _remove_from_queue(self, path: Path) -> None:
+        """Take an imported file off the queue (it now lives in the library)."""
+        if self._form_path == path:
+            self._form_path = None
+        item = self._items.pop(path, None)
+        if item is not None:
+            self.queue_list.takeItem(self.queue_list.row(item))
+        self.previews.pop(path, None)
+        self.experiments.pop(path, None)
 
     def show_outcomes(self, outcomes: list[ImportOutcome]) -> None:
         """Show success (green) or failure (red) per file; never show a failure as success.
 
         Incomplete-details imports are flagged so the user knows to complete them.
         """
-        raise NotImplementedError("F5: coming in the next piece")
+        incomplete = 0
+        for outcome in outcomes:
+            if not outcome.success:
+                icon, colour = "✗", ERROR_COLOUR
+                item = self._items.get(outcome.source_path)
+                if item is not None:
+                    item.setText(f"{outcome.source_path.name}: Import failed")
+                    item.setForeground(QBrush(ERROR_COLOUR))
+            elif (
+                outcome.recording is not None
+                and outcome.recording.status == RecordingStatus.DETAILS_INCOMPLETE
+            ):
+                icon, colour = "!", WARNING_COLOUR
+                incomplete += 1
+                self._remove_from_queue(outcome.source_path)
+            else:
+                icon, colour = "✓", OK_COLOUR
+                self._remove_from_queue(outcome.source_path)
+            text = outcome.message
+            if outcome.recovery_path is not None and str(outcome.recovery_path) not in text:
+                text += f" Recovery copy: {outcome.recovery_path}"
+            result = QListWidgetItem(f"{icon} {text}")
+            result.setForeground(QBrush(colour))
+            result.setToolTip(text)
+            self.results_list.addItem(result)
+            self.results_list.scrollToItem(result)
+        self._update_buttons()
+        self._on_selection_changed(self.queue_list.currentItem())
+
+        if not outcomes:
+            return
+        failed = [o for o in outcomes if not o.success]
+        if len(outcomes) == 1:
+            self.show_status(outcomes[0].message, not failed)
+        elif failed:
+            self.show_status(
+                f"{len(outcomes) - len(failed)} of {len(outcomes)} files imported. "
+                f"{len(failed)} could not be imported: see Results for the reasons.",
+                False,
+            )
+        else:
+            note = (
+                f" {incomplete} still need experiment details: complete them in the Library tab."
+                if incomplete
+                else ""
+            )
+            self.show_status(f"All {len(outcomes)} files imported.{note}", True)
