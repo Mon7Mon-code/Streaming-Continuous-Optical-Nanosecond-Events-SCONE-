@@ -7,13 +7,28 @@ database file; ``make_recording`` comes from tests/conftest.py.
 from __future__ import annotations
 
 import dataclasses
+import sqlite3
+import threading
 from datetime import UTC, date, datetime
 
 import pytest
 
 from scone.catalogue.repository import CatalogueRepository
+from scone.catalogue.schema import (
+    CAMERA_COLUMNS,
+    EXPERIMENT_COLUMNS,
+    RECORDING_COLUMNS,
+    SCHEMA_VERSION,
+)
 from scone.errors import CatalogueError, DuplicateRecordingError, RecordNotFoundError
-from scone.models import NumericRange, RecordingStatus, SearchQuery
+from scone.models import (
+    CameraMetadata,
+    ExperimentMetadata,
+    NumericRange,
+    Recording,
+    RecordingStatus,
+    SearchQuery,
+)
 
 SKIP = "F3 not implemented"
 
@@ -45,7 +60,6 @@ def test_data_survives_reopening_the_database(tmp_path, make_recording):
     second.close()
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_initialise_twice_is_safe(repo):
     repo.initialise()
 
@@ -195,9 +209,123 @@ def test_distinct_values_for_autocomplete(repo, three):
         repo.distinct_values("sha256")
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_unopenable_database_gives_catalogue_error(tmp_path):
     folder_not_file = tmp_path / "db_is_a_folder"
     folder_not_file.mkdir()
     with pytest.raises(CatalogueError):
         CatalogueRepository(folder_not_file).initialise()
+
+
+# ------------------------------------------------------------------ Stage 1: added tests
+# Schema, versioning, connection management and thread safety (reliability, US-10).
+
+
+def test_fresh_database_has_schema_version_and_no_wal(tmp_path):
+    db_path = tmp_path / "scone.db"
+    repository = CatalogueRepository(db_path)
+    repository.initialise()
+    repository.close()
+
+    connection = sqlite3.connect(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert {"recordings", "tags"} <= tables
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal"
+    finally:
+        connection.close()
+
+
+def test_database_from_newer_scone_is_refused_and_left_unchanged(tmp_path):
+    db_path = tmp_path / "scone.db"
+    connection = sqlite3.connect(db_path)
+    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    connection.close()
+
+    with pytest.raises(CatalogueError) as info:
+        CatalogueRepository(db_path).initialise()
+    assert "newer version" in info.value.user_message
+
+    connection = sqlite3.connect(db_path)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION + 1
+        assert connection.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0
+    finally:
+        connection.close()
+
+
+def test_file_that_is_not_a_database_gives_catalogue_error(tmp_path):
+    db_path = tmp_path / "scone.db"
+    db_path.write_text("this is not an SQLite database", encoding="utf-8")
+    with pytest.raises(CatalogueError):
+        CatalogueRepository(db_path).initialise()
+
+
+def test_missing_library_folder_gives_catalogue_error_and_creates_nothing(tmp_path):
+    library_root = tmp_path / "missing-library"
+    with pytest.raises(CatalogueError) as info:
+        CatalogueRepository(library_root / "scone.db").initialise()
+    assert "does not exist" in info.value.user_message
+    assert not library_root.exists()
+
+
+def test_failed_initialise_leaves_no_open_connection(tmp_path):
+    db_path = tmp_path / "scone.db"
+    db_path.write_text("not a database", encoding="utf-8")
+    repository = CatalogueRepository(db_path)
+    with pytest.raises(CatalogueError):
+        repository.initialise()
+    assert repository._connection is None
+    # After the problem is fixed, the same repository opens cleanly.
+    db_path.unlink()
+    repository.initialise()
+    repository.close()
+
+
+def test_close_twice_is_safe(tmp_path):
+    repository = CatalogueRepository(tmp_path / "scone.db")
+    repository.initialise()
+    repository.close()
+    repository.close()
+
+
+def test_schema_columns_match_the_shared_models():
+    # Fails when models.py changes (e.g. the experiment fields Chris confirms), as a reminder
+    # to update the schema and increase SCHEMA_VERSION.
+    nested = {"camera", "experiment"}
+    assert RECORDING_COLUMNS == tuple(
+        f.name for f in dataclasses.fields(Recording) if f.name not in nested
+    )
+    assert CAMERA_COLUMNS == tuple(f.name for f in dataclasses.fields(CameraMetadata))
+    assert EXPERIMENT_COLUMNS == tuple(
+        f.name for f in dataclasses.fields(ExperimentMetadata) if f.name != "tags"
+    )
+
+
+def test_repository_opened_on_one_thread_works_on_another(tmp_path):
+    # The UI opens the catalogue on the main thread and uses it from QThreadPool workers.
+    repository = CatalogueRepository(tmp_path / "scone.db")
+    repository.initialise()
+    errors: list[BaseException] = []
+    finished: list[bool] = []
+
+    def work() -> None:
+        try:
+            repository.initialise()  # runs SQL on the connection created by the main thread
+            finished.append(True)
+        except BaseException as error:  # captured so the main thread can report it
+            errors.append(error)
+
+    workers = [threading.Thread(target=work) for _ in range(4)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=10)
+
+    assert not any(worker.is_alive() for worker in workers), "a worker thread hung (deadlock?)"
+    assert errors == []
+    assert finished == [True] * 4
+    repository.close()

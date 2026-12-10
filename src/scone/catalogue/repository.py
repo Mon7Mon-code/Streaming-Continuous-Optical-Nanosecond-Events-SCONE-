@@ -8,14 +8,26 @@ module and parameterised queries (never build SQL with f-strings from user input
 
 from __future__ import annotations
 
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from scone.catalogue.schema import create_schema
+from scone.errors import CatalogueError, SconeError
 from scone.models import ExperimentMetadata, Recording, RecordingStatus, SearchQuery
 
 
 class CatalogueRepository:
     """The SQLite catalogue.
+
+    Threading: the UI calls the catalogue from background worker threads (``ui/workers.py``),
+    so the one connection is opened with ``check_same_thread=False`` and every operation,
+    including whole transactions, runs while holding ``self._lock``. It is a re-entrant lock
+    (``RLock``), so a method that holds it may call another method that takes it again on the
+    same thread without deadlocking. There is only one lock, so lock ordering cannot deadlock.
 
     Args:
         db_path: The database file (usually ``<library root>/scone.db``). The constructor only
@@ -24,15 +36,72 @@ class CatalogueRepository:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+        self._connection: sqlite3.Connection | None = None
+        self._lock = threading.RLock()
 
     def initialise(self) -> None:
         """Open (creating if needed) the database and its schema.
+
+        The library folder itself is never created here: starting SCONE must not create files
+        (see tests/test_app_launch.py). A missing folder gives a CatalogueError instead.
 
         Errors:
             CatalogueError with a plain-language message if the file cannot be opened or was
             written by a newer SCONE version.
         """
-        raise NotImplementedError("F3: owner TBD")
+        with self._lock:
+            opened_here = self._connection is None
+            connection = self._connection
+            try:
+                if connection is None:
+                    if not self.db_path.parent.is_dir():
+                        raise CatalogueError(
+                            f"The library folder {self.db_path.parent} does not exist. "
+                            "Check the library location in the SCONE settings, or create "
+                            "the folder, then start SCONE again."
+                        )
+                    connection = sqlite3.connect(self.db_path, check_same_thread=False)
+                    connection.execute("PRAGMA foreign_keys = ON")
+                create_schema(connection)
+            except (sqlite3.Error, SconeError) as error:
+                # Never keep a half-initialised connection: close it so a later call starts
+                # cleanly and no file handle is left open.
+                if opened_here and connection is not None:
+                    connection.close()
+                if isinstance(error, SconeError):
+                    raise
+                raise CatalogueError(
+                    f"The library database {self.db_path} could not be opened. It may be "
+                    "damaged, in use by another program, or not a SCONE database.",
+                    detail=f"{type(error).__name__}: {error}",
+                ) from error
+            self._connection = connection
+
+    @contextmanager
+    def _open_connection(self, action: str) -> Iterator[sqlite3.Connection]:
+        """Hold the lock and yield the open connection for one whole operation.
+
+        Args:
+            action: What the caller is doing, for the error message, e.g. "save the recording".
+
+        Errors:
+            CatalogueError if :meth:`initialise` has not succeeded, or for any sqlite3 error.
+            SconeError subclasses raised inside the block (e.g. RecordNotFoundError) pass
+            through unchanged.
+        """
+        with self._lock:
+            if self._connection is None:
+                raise CatalogueError(
+                    f"The library database is not open, so SCONE could not {action}. "
+                    "Check the library location and restart SCONE."
+                )
+            try:
+                yield self._connection
+            except sqlite3.Error as error:
+                raise CatalogueError(
+                    f"The library database could not {action}.",
+                    detail=f"{type(error).__name__}: {error}",
+                ) from error
 
     def add(self, recording: Recording) -> None:
         """Insert a new recording (all metadata and tags) in one transaction.
@@ -103,4 +172,7 @@ class CatalogueRepository:
 
     def close(self) -> None:
         """Close the database connection. Safe to call more than once."""
-        raise NotImplementedError("F3: owner TBD")
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
