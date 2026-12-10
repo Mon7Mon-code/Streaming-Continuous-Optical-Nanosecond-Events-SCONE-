@@ -263,9 +263,65 @@ the frozen services, not just its own tests.
 **Fake:** `fakes/fake_storage.py`'s `FakeExporter.export_csv` uses the real `CSV_COLUMNS`
 and `csv_row`, so `python -m scone --fake-backend` produces the same CSV as the real app.
 
-**Real files:** no F4 code reads `.cine` contents (it copies bytes), so synthetic bytes
-test it fully. To try it on the lab files once F1–F3 land, set `SCONE_SAMPLE_CINE` (see
-the main README) and import them in the app. Run `python -m pytest` and `ruff check .` before every commit.
+### Real-file testing
+
+`tests/integration/test_f4_real_files.py` runs F4 on the **real lab recordings**. It is
+skipped unless `SCONE_SAMPLE_CINE` is set, so CI never needs the files, and no `.cine` file
+is ever committed. F4 never interprets `.cine` contents (it copies and fingerprints bytes),
+so these tests confirm the real files behave exactly like the synthetic test data.
+
+**How to run** (paths separated by `:` on macOS/Linux, `;` on Windows):
+```bash
+# macOS / Linux
+SCONE_SAMPLE_CINE=~/Downloads/another_test30359.cine:~/Downloads/30359.cine \
+    python -m pytest tests/integration/test_f4_real_files.py -v
+```
+```powershell
+# Windows PowerShell
+$env:SCONE_SAMPLE_CINE = "C:\data\another_test30359.cine;C:\data\30359.cine"
+python -m pytest tests/integration/test_f4_real_files.py -v
+```
+
+**Safety.** The originals are only read. Every copy goes into pytest's temporary folder
+(deleted automatically), and a fixture checks after **every** test that each original's
+size, modified time and SHA-256 (computed with `hashlib`, independently of F4) are
+unchanged.
+
+**What the tests check**
+
+| Test | Checks |
+|---|---|
+| `test_file_is_the_complete_known_sample` | Size matches the documented value (complete download); SHA-256 matches the recorded fingerprint where one is known |
+| `test_sha256_file_matches_hashlib_with_progress` | `sha256_file` equals `hashlib`; one progress call per 8 MiB chunk, ending at 100 % |
+| `test_memory_stays_flat_while_hashing` | Python memory peak under 3 chunks (24 MiB) while hashing (`tracemalloc`) |
+| `test_store_sidecar_export_and_csv` | `store` gives a byte-identical copy at `2026/2026-12-01/<ID>__<name>`, progress "Copying…" then "Checking…", no `.part` left; storing again is refused; sidecar with 254 realistic frame timings is ASCII and round-trips; export copy's fingerprint matches; CSV has every column, the right fingerprint and `µ` in tags intact |
+
+**Results**
+
+Run on 2026-12-10, macOS, Python 3.13, internal SSD.
+
+| File | Size | SHA-256 | Result |
+|---|---|---|---|
+| `another_test30359.cine` | 33,312,228 B (matches docs) | `cf6b2089…5c310b31` (matches macOS `shasum -a 256`) | 4/4 passed; original unchanged |
+| `30359.cine` | 83,773,468 B (docs) | not yet recorded | Not yet run |
+
+Measurements from the same session (manual script, not part of the test suite):
+
+| Operation | 33 MB lab file | 1 GB synthetic file |
+|---|---|---|
+| `sha256_file` | 15 ms | 0.5 s |
+| `store` (copy + check + re-check) | 32 ms | 0.9 s |
+| `export_recording` | 18 ms | n/a |
+| Process memory growth | n/a | ~18 MB (same as for small files: does not grow with size) |
+
+Times above are for an internal SSD with the file already cached by the OS. On the lab's
+network drive the drive's speed is the limit (a 100 GB recording may take minutes), but
+memory stays flat and the progress bar and Cancel keep working.
+
+**To do before the demo:** run with `30359.cine` too, and add its fingerprint to `KNOWN`
+in the test once it has been checked with `shasum -a 256` (macOS) or `Get-FileHash`
+(Windows). Once F1–F3 are merged, also run the team's `tests/integration/test_sample_cine.py`
+and import both files through the real app. Run `python -m pytest` and `ruff check .` before every commit.
 
 ---
 
