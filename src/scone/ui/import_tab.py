@@ -11,7 +11,7 @@ import dataclasses
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -78,6 +78,51 @@ def session_details(experiment: ExperimentMetadata) -> ExperimentMetadata:
     return dataclasses.replace(ExperimentMetadata(), **shared)
 
 
+#: How many recent values per field are kept for autocomplete.
+MAX_RECENT = 20
+
+
+def ui_settings() -> QSettings:
+    """Where the UI remembers small things between runs (an .ini file in the user's
+    settings folder; never the library or the database)."""
+    return QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "SCONE", "scone-ui")
+
+
+def remembered_details() -> ExperimentMetadata:
+    """Operator, sample etc. (TEXT fields) from the last import, to pre-fill the form."""
+    settings = ui_settings()
+    values = {}
+    for spec in EXPERIMENT_FIELDS:
+        if spec.kind == FieldKind.TEXT:
+            value = settings.value(f"last/{spec.name}")
+            if isinstance(value, str) and value.strip():
+                values[spec.name] = value
+    return dataclasses.replace(ExperimentMetadata(), **values)
+
+
+def recent_values(name: str) -> list[str]:
+    """Recently used values of one TEXT field, newest first."""
+    value = ui_settings().value(f"recent/{name}", [])
+    if isinstance(value, str):  # QSettings returns a lone value as a plain string
+        value = [value]
+    return [v for v in value or [] if isinstance(v, str) and v.strip()]
+
+
+def remember_details(experiment: ExperimentMetadata) -> None:
+    """Remember the TEXT fields of a successful import for next time."""
+    settings = ui_settings()
+    for spec in EXPERIMENT_FIELDS:
+        if spec.kind != FieldKind.TEXT:
+            continue
+        value = getattr(experiment, spec.name)
+        if not value:
+            continue
+        settings.setValue(f"last/{spec.name}", value)
+        recent = [value] + [v for v in recent_values(spec.name) if v.lower() != value.lower()]
+        settings.setValue(f"recent/{spec.name}", recent[:MAX_RECENT])
+    settings.sync()
+
+
 class ImportTab(QWidget):
     """Import workflow.
 
@@ -113,7 +158,7 @@ class ImportTab(QWidget):
         #: The file whose details the form shows now (None if no importable file is selected).
         self._form_path: Path | None = None
         #: Details of the file edited last, used to pre-fill the next file.
-        self._last_details = ExperimentMetadata()
+        self._last_details = remembered_details()
         #: The running import, so Cancel can stop it (None when nothing is importing).
         self._import_worker: Worker | None = None
         #: Results of the running import, kept even if the user cancels (see start_queue).
@@ -206,6 +251,7 @@ class ImportTab(QWidget):
         self.form = ExperimentForm()
         self.form.setEnabled(False)
         self.form.changed.connect(self._save_form)
+        self._load_suggestions()
         self.camera_labels = self.form.camera_labels
         self.frame_rate_label = self.camera_labels["frame_rate"]
 
@@ -612,6 +658,12 @@ class ImportTab(QWidget):
         self.previews.pop(path, None)
         self.experiments.pop(path, None)
 
+    def _load_suggestions(self) -> None:
+        """Offer recently used values (e.g. operator names) while typing in the form."""
+        for spec in EXPERIMENT_FIELDS:
+            if spec.kind == FieldKind.TEXT:
+                self.form.set_suggestions(spec.name, recent_values(spec.name))
+
     def go_to_library(self) -> None:
         """Switch to the Library tab and select what was just imported."""
         from scone.ui.library_tab import LibraryTab  # here to keep the two tabs independent
@@ -635,6 +687,10 @@ class ImportTab(QWidget):
         """
         incomplete = 0
         imported_ids = [o.recording.recording_id for o in outcomes if o.success and o.recording]
+        imported = [o.recording for o in outcomes if o.success and o.recording is not None]
+        if imported:
+            remember_details(imported[-1].experiment)
+            self._load_suggestions()
         if imported_ids:
             self.last_imported_ids = imported_ids
             count = len(imported_ids)

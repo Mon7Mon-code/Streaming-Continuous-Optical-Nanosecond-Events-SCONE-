@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 
 import pytest
-from PySide6.QtCore import QDate, QLocale, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtCore import QDate, QLocale, QMimeData, QPoint, QPointF, QSettings, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QGuiApplication
 from PySide6.QtWidgets import QScrollArea
 
@@ -19,6 +19,7 @@ from scone.fields import EXPERIMENT_FIELDS, FieldKind
 from scone.models import IssueSeverity, RecordingStatus, SearchQuery
 from scone.ui import library_tab
 from scone.ui.experiment_form import INVALID_STYLE, ExperimentForm
+from scone.ui.import_tab import recent_values as ui_recent
 from scone.ui.library_tab import (
     COLUMNS,
     COMPLETE_TEXT,
@@ -31,6 +32,12 @@ from scone.ui.library_tab import (
     unused_name,
 )
 from scone.ui.main_window import MainWindow
+
+
+@pytest.fixture(autouse=True)
+def separate_ui_settings(tmp_path):
+    """Keep what the UI remembers between runs out of the real user settings."""
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "ui"))
 
 
 @pytest.fixture
@@ -707,6 +714,32 @@ def test_filters_can_be_hidden(window, qtbot):
     tab.filters_button.click()
     assert tab.filters_box.isVisibleTo(tab)
     assert tab.filters_button.text() == "Hide filters"
+
+
+def test_operator_and_sample_are_remembered_for_next_time(
+    window, qtbot, make_cine_file, complete_experiment, tmp_path
+):
+    tab = window.import_tab
+    tab.add_files([make_cine_file("a.cine")])
+    _wait_until_ready(qtbot, tab, 1)
+    tab.form.set_experiment(complete_experiment)
+    tab.form.changed.emit()
+    tab.start_queue()
+    qtbot.waitUntil(lambda: "imported as" in window.status_label.text(), timeout=5000)
+
+    # "Restart the app": a brand-new window starts with the remembered operator and sample.
+    config = AppConfig(tmp_path / "lib2", tmp_path / "lib2" / "scone.db")
+    backend = build_fake_backend(config)
+    new = MainWindow(config, backend.import_service, backend.record_service, backend.label)
+    qtbot.addWidget(new)
+    new.import_tab.add_files([make_cine_file("b.cine")])
+    _wait_until_ready(qtbot, new.import_tab, 1)
+    details = new.import_tab.form.get_experiment()
+    assert details.operator == complete_experiment.operator
+    assert details.sample_type == complete_experiment.sample_type
+    assert details.pressure_kpa is None, "numbers change per scan, so they are not remembered"
+    assert ui_recent("operator") == [complete_experiment.operator]
+    window.workers.wait_for_done(5000)
 
 
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):
