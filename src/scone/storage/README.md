@@ -120,3 +120,149 @@ real lab files). Skeleton acceptance tests are un-skipped as each part lands; ex
 cover cancelling part-way, empty and missing files, disk-full during a copy, time zones,
 Windows-illegal file names, unsafe library paths, free-space messages, and refusing
 to overwrite. Run `python -m pytest` and `ruff check .` before every commit.
+
+---
+
+# Technical reference
+
+Per-function detail for maintainers. Sections are added as each part is built.
+Progress callbacks are always `progress(done, total, message)`; cancellation always uses
+`scone.progress.check_cancelled(cancel)`, which raises `OperationCancelledError`.
+
+## `integrity.py`
+
+### `CHUNK_SIZE_BYTES = 8 * 1024 * 1024`
+Default read size (8 MiB). Large enough that per-call overhead is negligible and Cancel is
+still checked many times per second; small enough that memory use is trivial.
+
+### `sha256_file(path, chunk_size=CHUNK_SIZE_BYTES, progress=None, cancel=None) -> str`
+Returns the lower-case 64-character hex SHA-256 of the file. Used by F1 (duplicate check)
+and by `store` (re-hash of the final copy).
+
+How it works:
+1. Rejects `chunk_size <= 0` with `ValueError` (`read(0)` would loop forever, `read(-1)`
+   would load the whole file).
+2. Opens the file with mode `"rb"` (read-only, binary): it cannot be modified through this
+   handle.
+3. Gets the total size with `os.fstat(handle.fileno())`, i.e. from the file actually open,
+   not by looking the path up again.
+4. Loop: `check_cancelled` **before** each read (so a cancel costs no further disk work) →
+   `read(chunk_size)` → stop on empty bytes (end of file) → `hasher.update(chunk)` → add to
+   `done` → `progress(done, total, "Checking <name>")`.
+5. An empty file never enters the loop body, so one final `progress(0, 0, message)` is sent.
+
+Errors:
+| Cause | Raised |
+|---|---|
+| Any `OSError` opening or reading (missing, permission, locked, I/O error) | `UnreadableFileError` (path + OS message in `detail`) |
+| Cancel requested | `OperationCancelledError` |
+| `chunk_size <= 0` | `ValueError` (programming error) |
+
+Memory: one chunk at a time. With 8 MiB chunks a 12.8 MB file gives 2 progress calls; with
+1 MiB chunks it gives 13.
+
+### `copy_with_sha256(source_path, destination_path, chunk_size=..., progress=None, cancel=None, message=None) -> (sha256, bytes_copied)`
+Copies a file and hashes the bytes **as they are written**, in one pass. Internal to F4;
+used by `store` (writing the `.part` file) and by export.
+
+How it works:
+1. Opens the source with `"rb"` **first**. If that fails, nothing has been created.
+2. Opens the destination with `"xb"`: *exclusive create*. The operating system refuses
+   (`FileExistsError`) if the file already exists, so even a race with another program can
+   never cause an overwrite. The destination's folder must already exist.
+3. Same loop as `sha256_file`, plus `destination.write(chunk)`. Progress message defaults to
+   `"Copying <name>"`.
+4. After the loop: `flush()` (Python buffer → OS) then `os.fsync()` (OS cache → physical
+   disk), so the copy is really on disk before anyone verifies or reports it.
+5. Cleanup: the whole write phase is wrapped in `except BaseException` → delete the
+   destination → re-raise. `BaseException` (not `Exception`) also covers Ctrl+C and
+   interpreter shutdown. Deleting is safe because `"xb"` guarantees we created the file.
+
+Errors:
+| Cause | Raised |
+|---|---|
+| Source cannot be opened or read | `UnreadableFileError` |
+| Destination already exists | `FileExistsError` (raw `OSError`) |
+| Destination write fails (disk full, permission) | raw `OSError` |
+| Cancel requested | `OperationCancelledError` |
+
+Destination problems are deliberately left as raw `OSError`s so each caller converts them
+into its own plain-language error: `StorageError` in the library, `ExportError` in exports.
+
+## `library.py` (paths, free space, path safety)
+
+### Constants
+| Name | Value | Why |
+|---|---|---|
+| `PART_SUFFIX` | `".part"` | Temporary name while copying; renamed only after verification |
+| `SAFETY_MARGIN_BYTES` | 1024³ (1 GB) | Never fill the drive completely (would break other programs and the database) |
+| `_BYTES_PER_GB` | 1024³ | Messages match what Windows Explorer calls a GB |
+| `_UNSAFE_FILENAME_CHARS` | regex `[<>:"/\\|?*\x00-\x1f]` | Characters Windows forbids in file names, plus control characters |
+
+### `LibraryStore(root)`
+Only stores `root`. Creates no folders: the library is created lazily on the first `store`,
+so constructing a store (e.g. at app start) never touches the disk.
+
+### `destination_for(recording_id, original_filename, imported_at_utc) -> str`
+Returns the **library path** `YYYY/YYYY-MM-DD/<ID>__<safe name>`.
+
+1. Refuses a naive datetime (`tzinfo is None`) with `ValueError`. Python would otherwise
+   guess local time, silently filing recordings under the wrong day on some PCs.
+2. Converts to UTC with `astimezone(UTC)` and takes the year and date from that.
+3. Replaces every unsafe character in the original file name with `_`. This also removes
+   `/` and `\`, so a file name can never add extra folders.
+4. Joins with `PurePosixPath`, which always uses `/` whatever the operating system.
+
+Pure function: no disk access. Example: `("SCN-20261201-143205-0001", "30359.cine",
+2026-12-01 14:32:05 UTC)` → `"2026/2026-12-01/SCN-20261201-143205-0001__30359.cine"`.
+
+### `ensure_free_space(required_bytes) -> None`
+1. Rejects negative sizes with `ValueError`.
+2. Finds the nearest existing folder at or above `root` (`_nearest_existing_folder`): the
+   library may not exist yet, but its parent is on the same drive.
+3. `shutil.disk_usage(folder).free`. An `OSError` here (e.g. a disconnected network drive)
+   becomes `StorageError` ("…Check that the library drive is connected.").
+4. If `required_bytes + SAFETY_MARGIN_BYTES > free`, raises `InsufficientSpaceError`:
+   *"The library drive is full: X GB needed (including a 1.0 GB safety margin), Y GB free.
+   Free up space or choose another library folder, then try again."* Raw byte counts go in
+   `detail`.
+
+Never creates folders; only reads.
+
+### `absolute_path(library_path) -> Path`
+The **single gateway** from a stored library path to a real file. Two layers of checks,
+both raising the same `StorageError` ("…not inside the library folder… The library
+database may be damaged."):
+
+1. **Text checks** on the string, refusing:
+   - empty or `"."` (no parts);
+   - absolute paths (`/etc/passwd`);
+   - backslashes (library paths always use `/`; on Windows `\` is a separator and could
+     hide a `..`);
+   - a colon in the first part (Windows drive letters such as `C:/…`).
+2. **Location check**: build `root / parts`, normalise it with `os.path.abspath` (which
+   removes `..` segments in the text), then `resolve()` both it and the root (following
+   symbolic links) and require the result to be **inside** the root and **not the root
+   itself** (`Path.is_relative_to`).
+
+Returns the normalised absolute path (not the symlink-resolved one), so the path shown to
+users matches the library folder they configured.
+
+### Helpers
+- `_nearest_existing_folder(path)`: walk up `parent` until something exists, stopping at
+  the drive root.
+- `_gb(n)`: format bytes as `"12.0 GB"` (one decimal place, 1024³ bytes per GB).
+
+## Design decisions log
+| Decision | Choice | Reason |
+|---|---|---|
+| Chunk size | 8 MiB | Flat memory for 100 GB+ files; Cancel stays responsive |
+| Never overwrite | `"xb"` exclusive create | Enforced by the OS, so no race window |
+| Durability | `flush` + `fsync` before verifying | Verify what is really on disk |
+| Partial files | Deleted on any `BaseException` | Never leave half a copy, even on Ctrl+C |
+| Destination errors from the copy helper | Raw `OSError` | Each caller words its own message |
+| Date folders | UTC date; naive datetimes refused | Same folder on every PC |
+| GB unit | 1024³ | Matches Windows Explorer |
+| Free-space margin | 1 GB | Never fill the drive completely |
+| Path storage | Relative, `/`-separated | Library folder can be moved or shared |
+| Path safety | Text checks + resolved containment | Damaged data cannot escape the library |
