@@ -555,6 +555,7 @@ class LibraryTab(QWidget):
             date_edit.dateChanged.connect(self._schedule_search)
 
         filters = QGroupBox("Filters")
+        self.filters_box = filters
         grid = QFormLayout(filters)
         grid.addRow(
             "Operator:", self._row(self.operator_combo, QLabel("Sample:"), self.sample_combo)
@@ -588,6 +589,11 @@ class LibraryTab(QWidget):
         top = QHBoxLayout()
         top.addWidget(self.search_box, 1)
         top.addWidget(self.clear_button)
+        self.filters_button = QPushButton("Hide filters")
+        self.filters_button.setCheckable(True)
+        self.filters_button.setToolTip("Hide or show the filters to give the table more room.")
+        self.filters_button.toggled.connect(self.set_filters_hidden)
+        top.addWidget(self.filters_button)
 
         # Double-click (or Enter) on a row opens its details in a separate window.
         self.table.cellDoubleClicked.connect(lambda _row, _column: self.open_selected())
@@ -736,6 +742,13 @@ class LibraryTab(QWidget):
         self.date_to.set_value(None)
         self._timer.stop()
         self.apply_search(SearchQuery())
+
+    def set_filters_hidden(self, hidden: bool) -> None:
+        """Hide the filters panel (they keep working while hidden)."""
+        self.filters_box.setVisible(not hidden)
+        self.filters_button.setText("Show filters" if hidden else "Hide filters")
+        if self.filters_button.isChecked() != hidden:
+            self.filters_button.setChecked(hidden)
 
     def reveal(self, recording_ids: list[str]) -> None:
         """Show every recording (filters cleared) and select the first of ``recording_ids``."""

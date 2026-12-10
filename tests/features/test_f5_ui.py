@@ -699,6 +699,16 @@ def test_view_in_library_after_import(window, qtbot, make_cine_file):
     window.workers.wait_for_done(5000)
 
 
+def test_filters_can_be_hidden(window, qtbot):
+    tab = window.library_tab
+    tab.filters_button.click()
+    assert not tab.filters_box.isVisibleTo(tab)
+    assert tab.filters_button.text() == "Show filters"
+    tab.filters_button.click()
+    assert tab.filters_box.isVisibleTo(tab)
+    assert tab.filters_button.text() == "Hide filters"
+
+
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):
     window.import_tab.add_files([make_cine_file()])
     assert window.workers.active_count >= 1, "work must run through window.workers"
