@@ -14,7 +14,8 @@ Covers US-07 (store without overwriting), US-09 (retrieve), NFR-01 (integrity), 
 | File | What it does | Status |
 |---|---|---|
 | `integrity.py` | `sha256_file` (fingerprint a file) and `copy_with_sha256` (copy + fingerprint in one pass) | Done |
-| `library.py` | `LibraryStore`: library paths, free-space check, verified `store`, JSON sidecars | To do |
+| `library.py` | `LibraryStore`: library paths, free-space check, path safety | Done |
+| `library.py` | `LibraryStore`: verified `store`, JSON sidecars | To do |
 | `export.py` | `Exporter`: verified copy + JSON to a chosen folder, search results as CSV | To do |
 
 ## Core ideas
@@ -57,7 +58,22 @@ StoredFile(library_path, sha256, size_bytes)
 ```
 
 Before any of this, the import service calls `ensure_free_space(size)`, which refuses with
-e.g. *"The library drive is full: 12.0 GB needed, 3.1 GB free."* (1 GB safety margin).
+e.g. *"The library drive is full: 13.0 GB needed (including a 1.0 GB safety margin), 3.1 GB
+free."* The check runs on the nearest folder that exists (the library folder may not have
+been created yet) and never creates folders itself. "GB" means 1024³ bytes, matching what
+Windows Explorer shows.
+
+### Library paths: stored relative, resolved safely
+The database and sidecars store each location as a **library path**: relative to the
+library root, always with forward slashes (`2026/2026-12-01/SCN-…__30359.cine`). Because it
+is relative, the whole library folder can be moved or opened from another PC without
+rewriting the database.
+
+`absolute_path()` is the **only** place a library path becomes a real location on disk. It
+refuses (with `StorageError`) anything that could escape the library: empty paths, absolute
+paths (`/etc/x`), drive letters (`C:/x`), backslashes, and `..` segments that climb out of the
+root (checked again after resolving symbolic links). So a damaged or edited database entry
+can never make SCONE read, export or write a file elsewhere on the computer.
 
 ### Library layout
 ```
@@ -67,8 +83,11 @@ e.g. *"The library drive is full: 12.0 GB needed, 3.1 GB free."* (1 GB safety ma
     SCN-20261201-143205-7f3a__30359.cine     ← verified copy (never modified)
     SCN-20261201-143205-7f3a.json            ← sidecar
 ```
-Dates are the **UTC** import date. Characters Windows does not allow in file names
-(`< > : " / \ | ? *`) are replaced with `_`.
+Dates are the **UTC** import date, so a recording imported at 00:30 on 2 Dec in UTC+2 goes
+in the `2026-12-01` folder on every PC. A time without a time zone is refused as a
+programming error. Characters Windows does not allow in file names (`< > : " / \ | ? *` and
+invisible control characters) are replaced with `_`, so the library works on the lab's
+Windows PCs.
 
 ### Sidecars (`<ID>.json`)
 The content is `scone.models.build_sidecar(recording, frame_timing)`: ID, checksum, library
@@ -98,5 +117,6 @@ rewrites the sidecar; the video is never touched.
 ## Testing
 `tests/features/test_f4_storage.py` uses only temporary folders and synthetic bytes (never
 real lab files). Skeleton acceptance tests are un-skipped as each part lands; extra tests
-cover cancelling part-way, empty and missing files, disk-full during a copy, and refusing
+cover cancelling part-way, empty and missing files, disk-full during a copy, time zones,
+Windows-illegal file names, unsafe library paths, free-space messages, and refusing
 to overwrite. Run `python -m pytest` and `ruff check .` before every commit.

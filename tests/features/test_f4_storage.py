@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -149,7 +149,6 @@ def test_copy_with_sha256_failure_part_way_removes_partial_copy(tmp_path, source
     assert not (tmp_path / "copy.cine").exists()
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_destination_uses_utc_date_folders_and_id(tmp_path):
     store = LibraryStore(tmp_path / "lib")
     assert store.destination_for(RID, "30359.cine", WHEN) == f"2026/2026-12-01/{RID}__30359.cine"
@@ -194,7 +193,6 @@ def test_cancelled_copy_leaves_nothing(tmp_path, source):
     assert not [p for p in (tmp_path / "lib").rglob("*") if p.is_file()]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_not_enough_space_is_reported_before_copying(tmp_path):
     store = LibraryStore(tmp_path / "lib")
     with pytest.raises(InsufficientSpaceError) as info:
@@ -214,10 +212,60 @@ def test_sidecar_is_written_next_to_file_and_round_trips(tmp_path, make_recordin
     assert store.read_frame_timing(recording) == timing
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_paths_outside_the_library_are_refused(tmp_path):
     with pytest.raises(StorageError):
         LibraryStore(tmp_path / "lib").absolute_path("../../etc/passwd")
+
+
+# --- Extra F4 library path and free-space tests -----------------------------------------
+
+
+def test_destination_uses_utc_date_even_for_other_time_zones(tmp_path):
+    # 00:30 on 2 Dec in UTC+2 is 22:30 on 1 Dec in UTC, so it belongs in the 1 Dec folder.
+    plus_two = timezone(timedelta(hours=2))
+    when = datetime(2026, 12, 2, 0, 30, tzinfo=plus_two)
+    path = LibraryStore(tmp_path / "lib").destination_for(RID, "30359.cine", when)
+    assert path.startswith("2026/2026-12-01/")
+
+
+def test_destination_refuses_time_without_time_zone(tmp_path):
+    with pytest.raises(ValueError):
+        LibraryStore(tmp_path / "lib").destination_for(RID, "a.cine", datetime(2026, 12, 1))
+
+
+def test_destination_replaces_characters_windows_forbids(tmp_path):
+    path = LibraryStore(tmp_path / "lib").destination_for(RID, 'run<1>:"a/b\\c|?*.cine', WHEN)
+    assert path == f"2026/2026-12-01/{RID}__run_1___a_b_c___.cine"
+
+
+def test_absolute_path_maps_library_path_under_root(tmp_path):
+    store = LibraryStore(tmp_path / "lib")
+    result = store.absolute_path(f"2026/2026-12-01/{RID}__30359.cine")
+    assert result == (tmp_path / "lib" / "2026" / "2026-12-01" / f"{RID}__30359.cine").absolute()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", ".", "/etc/passwd", "C:/Windows/x", "2026\\..\\..\\x", "2026/../../outside", "a/../.."],
+)
+def test_absolute_path_refuses_unsafe_paths(tmp_path, bad):
+    with pytest.raises(StorageError) as info:
+        LibraryStore(tmp_path / "lib").absolute_path(bad)
+    assert "library" in info.value.user_message
+
+
+def test_free_space_ok_for_small_file_and_library_folder_not_created(tmp_path):
+    root = tmp_path / "lib" / "not" / "yet"
+    LibraryStore(root).ensure_free_space(1024)  # does not raise
+    assert not root.exists()  # only checks; never creates folders
+
+
+def test_free_space_message_shows_sizes_in_gb(tmp_path):
+    with pytest.raises(InsufficientSpaceError) as info:
+        LibraryStore(tmp_path).ensure_free_space(10**18)
+    message = info.value.user_message
+    assert message.startswith("The library drive is full:")
+    assert "GB needed" in message and "GB free" in message
 
 
 @pytest.mark.skip(reason=SKIP)
