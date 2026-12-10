@@ -41,14 +41,12 @@ def repo(tmp_path):
     repository.close()
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_added_recording_reads_back_identically(repo, make_recording):
     recording = make_recording()
     repo.add(recording)
     assert repo.get(recording.recording_id) == recording
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_data_survives_reopening_the_database(tmp_path, make_recording):
     first = CatalogueRepository(tmp_path / "scone.db")
     first.initialise()
@@ -64,7 +62,6 @@ def test_initialise_twice_is_safe(repo):
     repo.initialise()
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_duplicate_checksum_is_refused(repo, make_recording):
     repo.add(make_recording())
     with pytest.raises(DuplicateRecordingError) as info:
@@ -72,21 +69,18 @@ def test_duplicate_checksum_is_refused(repo, make_recording):
     assert info.value.existing_id == "SCN-20261201-143205-0001"
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_duplicate_id_is_refused(repo, make_recording):
     repo.add(make_recording())
     with pytest.raises(DuplicateRecordingError):
         repo.add(make_recording(sha256="b" * 64))
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_find_by_checksum(repo, make_recording):
     repo.add(make_recording())
     assert repo.find_by_checksum("a" * 64).recording_id == "SCN-20261201-143205-0001"
     assert repo.find_by_checksum("f" * 64) is None
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_unknown_id_raises_not_found(repo):
     with pytest.raises(RecordNotFoundError):
         repo.get("SCN-20000101-000000-dead")
@@ -329,3 +323,88 @@ def test_repository_opened_on_one_thread_works_on_another(tmp_path):
     assert errors == []
     assert finished == [True] * 4
     repository.close()
+
+
+# ------------------------------------------------------------------ Stage 2: added tests
+# Round-trip fidelity, atomic writes and duplicate safety (US-07, US-09, NFR-01, NFR-02).
+
+
+def test_round_trip_keeps_none_values_non_ascii_text_paths_and_tag_order(repo, make_recording):
+    recording = make_recording(
+        source_path="C:\\Lab data\\Émilie\\run 01.cine",
+        status=RecordingStatus.DETAILS_INCOMPLETE,
+        camera=CameraMetadata(),  # every camera value unknown (None)
+        experiment=ExperimentMetadata(
+            operator="Émilie Müller",
+            sample_type="微泡 lipid",
+            notes="",
+            tags=("zeta", "alpha", "mu"),  # deliberately not alphabetical
+        ),
+    )
+    repo.add(recording)
+    assert repo.get(recording.recording_id) == recording
+    assert repo.find_by_checksum(recording.sha256) == recording
+
+
+def test_failed_add_rolls_back_and_writes_nothing(tmp_path, make_recording):
+    # A None tag passes model construction and to_dict, then breaks the tags table's NOT NULL
+    # rule. The tags are inserted AFTER the recording row, so this checks the rollback.
+    db_path = tmp_path / "scone.db"
+    repository = CatalogueRepository(db_path)
+    repository.initialise()
+    broken = make_recording(experiment=ExperimentMetadata(tags=("good run", None)))
+
+    with pytest.raises(CatalogueError) as info:
+        repository.add(broken)
+    assert "tags.tag" in info.value.detail  # the failure came from the tags insert
+    with pytest.raises(RecordNotFoundError):
+        repository.get(broken.recording_id)
+    assert repository.find_by_checksum(broken.sha256) is None
+    repository.add(make_recording())  # the repository is still usable afterwards
+    repository.close()
+
+    connection = sqlite3.connect(db_path)
+    try:
+        assert connection.execute("SELECT count(*) FROM recordings").fetchone()[0] == 1
+        assert connection.execute("SELECT count(*) FROM tags").fetchone()[0] == 1
+    finally:
+        connection.close()
+
+
+def test_simultaneous_adds_of_the_same_file_store_it_once(repo, make_recording):
+    # Two worker threads import the same file (same checksum) at the same moment.
+    candidates = [
+        make_recording(recording_id="SCN-20261201-143205-0001"),
+        make_recording(recording_id="SCN-20261201-143205-0002"),
+    ]
+    start = threading.Barrier(len(candidates))
+    outcomes: list[object] = []
+
+    def work(recording) -> None:
+        try:
+            start.wait(timeout=5)
+            repo.add(recording)
+            outcomes.append("stored")
+        except BaseException as error:  # captured so the main thread can check it
+            outcomes.append(error)
+
+    workers = [threading.Thread(target=work, args=(r,)) for r in candidates]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=10)
+
+    assert not any(worker.is_alive() for worker in workers), "a worker thread hung (deadlock?)"
+    assert outcomes.count("stored") == 1
+    duplicates = [o for o in outcomes if isinstance(o, DuplicateRecordingError)]
+    assert len(duplicates) == 1
+    stored_id = repo.find_by_checksum("a" * 64).recording_id
+    assert duplicates[0].existing_id == stored_id
+
+
+def test_using_the_repository_before_initialise_gives_catalogue_error(tmp_path):
+    repository = CatalogueRepository(tmp_path / "scone.db")
+    with pytest.raises(CatalogueError) as info:
+        repository.get("SCN-20261201-143205-0001")
+    assert not isinstance(info.value, RecordNotFoundError)
+    assert "not open" in info.value.user_message

@@ -15,9 +15,77 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from scone.catalogue.schema import create_schema
-from scone.errors import CatalogueError, SconeError
+from scone.catalogue.schema import (
+    CAMERA_COLUMNS,
+    EXPERIMENT_COLUMNS,
+    RECORDING_COLUMNS,
+    create_schema,
+)
+from scone.errors import CatalogueError, DuplicateRecordingError, RecordNotFoundError, SconeError
 from scone.models import ExperimentMetadata, Recording, RecordingStatus, SearchQuery
+
+#: Every column of the recordings table, in the order used for INSERT and SELECT.
+_ALL_COLUMNS = RECORDING_COLUMNS + CAMERA_COLUMNS + EXPERIMENT_COLUMNS
+
+# These SQL strings are built once from the fixed column names in schema.py (never from user
+# input). Every value is passed separately as a "?" parameter.
+_INSERT_RECORDING_SQL = (
+    f"INSERT INTO recordings ({', '.join(_ALL_COLUMNS)}) "
+    f"VALUES ({', '.join('?' for _ in _ALL_COLUMNS)})"
+)
+_SELECT_RECORDING_SQL = f"SELECT {', '.join(_ALL_COLUMNS)} FROM recordings WHERE recording_id = ?"
+
+
+def _recording_to_row(recording: Recording) -> tuple[object, ...]:
+    """Flatten a Recording into column values, in ``_ALL_COLUMNS`` order.
+
+    Uses the shared ``Recording.to_dict`` so the database stores exactly what the sidecar
+    stores: ISO-8601 text for datetimes and dates, the status value, None for unknown values.
+    """
+    data = recording.to_dict()
+    camera = data["camera"]
+    experiment = data["experiment"]
+    return (
+        tuple(data[name] for name in RECORDING_COLUMNS)
+        + tuple(camera[name] for name in CAMERA_COLUMNS)
+        + tuple(experiment[name] for name in EXPERIMENT_COLUMNS)
+    )
+
+
+def _read_recording(connection: sqlite3.Connection, recording_id: str) -> Recording | None:
+    """Load one recording and its tags (in their original order), or None if there is none."""
+    row = connection.execute(_SELECT_RECORDING_SQL, (recording_id,)).fetchone()
+    if row is None:
+        return None
+    values = dict(zip(_ALL_COLUMNS, row, strict=True))
+    tags = [
+        tag
+        for (tag,) in connection.execute(
+            "SELECT tag FROM tags WHERE recording_id = ? ORDER BY position", (recording_id,)
+        )
+    ]
+    data = {name: values[name] for name in RECORDING_COLUMNS}
+    data["camera"] = {name: values[name] for name in CAMERA_COLUMNS}
+    data["experiment"] = {name: values[name] for name in EXPERIMENT_COLUMNS}
+    data["experiment"]["tags"] = tags
+    return Recording.from_dict(data)
+
+
+@contextmanager
+def _write_transaction(connection: sqlite3.Connection) -> Iterator[None]:
+    """Run a block as one transaction: commit if it succeeds, roll back on ANY error.
+
+    BEGIN IMMEDIATE takes SQLite's write lock at the start, so checks made inside the block
+    (e.g. "is this checksum already stored?") stay true until the commit, even if another
+    SCONE program uses the same database file. Callers hold the repository lock throughout.
+    """
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
 
 
 class CatalogueRepository:
@@ -113,7 +181,30 @@ class CatalogueRepository:
         Acceptance criteria:
             the record can be read back with :meth:`get` exactly equal to what was added.
         """
-        raise NotImplementedError("F3: owner TBD")
+        with self._open_connection("save the recording") as connection:
+            with _write_transaction(connection):
+                # Same order as the fake: a checksum match names the recording already stored.
+                existing = connection.execute(
+                    "SELECT recording_id FROM recordings WHERE sha256 = ?", (recording.sha256,)
+                ).fetchone()
+                if existing is not None:
+                    raise DuplicateRecordingError(existing[0])
+                same_id = connection.execute(
+                    "SELECT 1 FROM recordings WHERE recording_id = ?", (recording.recording_id,)
+                ).fetchone()
+                if same_id is not None:
+                    raise DuplicateRecordingError(recording.recording_id)
+
+                # A plain INSERT never replaces a row; the PRIMARY KEY and UNIQUE constraints
+                # are the final guard.
+                connection.execute(_INSERT_RECORDING_SQL, _recording_to_row(recording))
+                connection.executemany(
+                    "INSERT INTO tags (recording_id, position, tag) VALUES (?, ?, ?)",
+                    [
+                        (recording.recording_id, position, tag)
+                        for position, tag in enumerate(recording.experiment.tags)
+                    ],
+                )
 
     def get(self, recording_id: str) -> Recording:
         """Return one recording.
@@ -121,11 +212,24 @@ class CatalogueRepository:
         Errors:
             RecordNotFoundError if there is no such ID.
         """
-        raise NotImplementedError("F3: owner TBD")
+        with self._open_connection("read the recording") as connection:
+            recording = _read_recording(connection, recording_id)
+        if recording is None:
+            raise RecordNotFoundError(
+                f"Recording {recording_id} could not be found in the library.",
+                detail=recording_id,
+            )
+        return recording
 
     def find_by_checksum(self, sha256: str) -> Recording | None:
         """Return the recording with this SHA-256, or None (used for duplicate detection)."""
-        raise NotImplementedError("F3: owner TBD")
+        with self._open_connection("check for duplicate recordings") as connection:
+            row = connection.execute(
+                "SELECT recording_id FROM recordings WHERE sha256 = ?", (sha256,)
+            ).fetchone()
+            if row is None:
+                return None
+            return _read_recording(connection, row[0])
 
     def search(self, query: SearchQuery) -> list[Recording]:
         """Return recordings matching every filter in ``query``, newest import first.
