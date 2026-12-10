@@ -19,6 +19,113 @@ Covers US-07 (store without overwriting), US-09 (retrieve), NFR-01 (integrity), 
 | `library.py` | `LibraryStore`: JSON sidecars | Done |
 | `export.py` | `Exporter`: verified copy + JSON to a chosen folder, search results as CSV | Done |
 
+## The full flow
+
+F4 is never called by the UI directly. The UI calls the shared services (`ImportService`,
+`RecordService`), and they call F4 alongside F1 (checks), F2 (camera settings) and F3
+(database). The four journeys a recording takes, and exactly what F4 does in each:
+
+### Journey 1: importing a recording
+
+```
+ User picks 30359.cine
+        │
+        ▼
+ ┌─ PREPARE (nothing written) ───────────────────────────────────────────────┐
+ │ F1 validate   is it a complete .cine? fingerprint it with F4 sha256_file  │
+ │               already in the catalogue? → refused, names the existing ID  │
+ │ F2 extract    camera settings + per-frame timing                          │
+ └───────────────────────────────────────────────────────────────────────────┘
+        │  user fills in the experiment form
+        ▼
+ ┌─ COMMIT (written to disk) ────────────────────────────────────────────────┐
+ │ new ID        SCN-20261201-143205-7f3a                                    │
+ │ F4 ensure_free_space   file size + 1 GB margin, or stop: "drive is full"  │
+ │ F4 store               the verified copy (steps 1–6 below)                │
+ │ F4 write_sidecar       <ID>.json next to the copy                         │
+ │ F3 add                 the database row                                   │
+ └───────────────────────────────────────────────────────────────────────────┘
+        │
+        ▼
+ "30359.cine imported as SCN-20261201-143205-7f3a."
+```
+
+What `store` does, step by step:
+
+| # | Step | If it goes wrong |
+|---|---|---|
+| 1 | Work out `2026/2026-12-01/<ID>__30359.cine` (UTC date, Windows-safe name); refuse if a file is already there | `StorageError`, nothing copied |
+| 2 | Create the date folders if needed | `StorageError` |
+| 3 | Copy in 8 MB chunks to `<name>.part`, fingerprinting as it goes; progress "Copying…"; Cancel works; `fsync` | Partial copy deleted; disk full → "ran out of space" |
+| 4 | Compare the copy's fingerprint with F1's | Copy deleted, `IntegrityError` |
+| 5 | Rename `.part` → final name, never overwriting | `.part` deleted, `StorageError` |
+| 6 | Read the final copy back and fingerprint it again; progress "Checking…" | Mismatch: copy **kept for inspection**, path in the message. Cancel: copy deleted |
+
+Any failure removes the date folders `store` created (if empty), and the import is never
+reported as a success. The original file is only ever read.
+
+If the copy succeeds but the sidecar or database step fails, the import service marks the
+sidecar `FAILED` and tells the user where the copy is, so nothing is lost and nothing is
+reported as complete.
+
+### Journey 2: editing a recording's details
+
+```
+ Library tab: user changes pressure 300 → 450 kPa
+        │
+        ▼
+ F3 update_experiment       database row updated (status + updated_at)
+ F4 read_frame_timing       take the per-frame timing from the existing sidecar
+ F4 write_sidecar           rewrite <ID>.json with the new details + the same timing
+        │                    (temp file → fsync → os.replace: never half a file)
+        ▼
+ The .cine is never opened. Its fingerprint is unchanged.
+```
+
+### Journey 3: exporting a recording to share
+
+```
+ User picks a recording and a folder (outside the library)
+        │
+        ▼
+ F4 export_recording
+   1. find the library copy and read its sidecar timing      missing/damaged → ExportError
+   2. refuse if <ID>__30359.cine or <ID>.json already exists in the folder
+   3. copy to .part in chunks, fingerprinting; progress "Exporting…"; Cancel works
+   4. fingerprint must equal the one recorded at import       else IntegrityError, nothing kept
+   5. write <ID>.json (never overwrite)
+   6. rename .part → <ID>__30359.cine (never overwrite)
+        │                    any failure removes everything this export created
+        ▼
+ out/SCN-…__30359.cine  +  out/SCN-….json   (the library is only read)
+```
+
+### Journey 4: exporting search results as a spreadsheet
+
+```
+ Library tab: user searches, then "Export CSV"
+        │
+        ▼
+ F3 search                  the matching recordings
+ F4 export_csv              one row per recording, every field, tags as "a;b",
+        │                    blanks for unknown values; refuses to overwrite;
+        ▼                    a half-written file is deleted
+ results.csv  →  Excel, MATLAB readtable, pandas read_csv
+```
+
+### Who calls what
+
+| F4 function | Called by | When |
+|---|---|---|
+| `sha256_file` | F1 validator; `store` (re-check) | Prepare; commit |
+| `ensure_free_space` | `ImportService.commit` | Before every copy |
+| `store` | `ImportService.commit` | Import |
+| `write_sidecar` | `ImportService.commit`; `RecordService.update_details` | Import; edit; marking a failed import |
+| `read_frame_timing` | `RecordService.update_details`; `export_recording` | Edit; export |
+| `absolute_path` | `RecordService.absolute_path`; store; sidecars; export | Retrieve the file for a record |
+| `export_recording` | `RecordService.export` | Export |
+| `export_csv` | `RecordService.export_search_csv` | Export CSV |
+
 ## Core ideas
 
 ### 1. Fingerprints (SHA-256)
@@ -146,7 +253,19 @@ replace keeping the old version, unsafe IDs, and ASCII output for MATLAB. Export
 cover the JSON content (incl. frame timing), progress, existing files, a missing or damaged
 library file, Cancel, failure after the JSON is written, exporting into the library,
 a damaged sidecar, and CSV round-trips (every column once, tags, quotes, new lines, empty
-cells, header-only, refusing to overwrite, missing folder). Run `python -m pytest` and `ruff check .` before every commit.
+cells, header-only, refusing to overwrite, missing folder).
+
+**End-to-end tests** run the real F4 inside the shared `ImportService` and `RecordService`
+(with the F1–F3 fakes; the F1 fake is given a real content fingerprint): import → edit →
+export → CSV, importing the same file twice, and a full library drive. They show F4 fits
+the frozen services, not just its own tests.
+
+**Fake:** `fakes/fake_storage.py`'s `FakeExporter.export_csv` uses the real `CSV_COLUMNS`
+and `csv_row`, so `python -m scone --fake-backend` produces the same CSV as the real app.
+
+**Real files:** no F4 code reads `.cine` contents (it copies bytes), so synthetic bytes
+test it fully. To try it on the lab files once F1–F3 land, set `SCONE_SAMPLE_CINE` (see
+the main README) and import them in the app. Run `python -m pytest` and `ruff check .` before every commit.
 
 ---
 
@@ -428,7 +547,7 @@ Unlike `store`, there is no second re-hash: the copy was hashed as it was writte
 `fsync`-ed, and it is a disposable copy, while the library copy is the archive.
 
 ### `export_csv(recordings, csv_path) -> Path`
-1. Build every row first (`_csv_row`), so a data problem cannot leave a partial file.
+1. Build every row first (`csv_row`), so a data problem cannot leave a partial file.
 2. Open `csv_path` with mode `"x"`: exists → `ExportError` (file untouched); other
    `OSError` (e.g. folder missing) → `ExportError` ("…could not be created…").
 3. `csv.DictWriter` with `CSV_COLUMNS`: header row, then one row per recording. UTF-8, no
@@ -436,7 +555,7 @@ Unlike `store`, there is no second re-hash: the copy was hashed as it was writte
 4. `flush` + `fsync`. On any failure the half-written file is deleted, so a partial CSV is
    never mistaken for a complete one.
 
-### `_csv_row(recording)`
+### `csv_row(recording)`
 Flattens `recording.to_dict()`: record fields + `camera` + `experiment`. Tags are joined
 with `TAG_SEPARATOR` (`";"`). `None` → empty cell (blank in Excel, `NaN` in pandas, missing
 in MATLAB). Dates are the same ISO-8601 UTC text as in the JSON.

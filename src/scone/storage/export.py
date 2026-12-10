@@ -235,7 +235,7 @@ class Exporter:
             ExportError if the file exists or cannot be written.
         """
         csv_path = Path(csv_path)
-        rows = [_csv_row(recording) for recording in recordings]  # before touching the disk
+        rows = [csv_row(recording) for recording in recordings]  # before touching the disk
 
         try:
             # "x" = create a NEW file; the operating system refuses if it already exists.
@@ -279,7 +279,7 @@ class Exporter:
 # --------------------------------------------------------------------------------------
 
 
-def _csv_row(recording: Recording) -> dict[str, Any]:
+def csv_row(recording: Recording) -> dict[str, Any]:
     """Flatten a recording into one CSV row keyed by :data:`CSV_COLUMNS`.
 
     Uses the same ``to_dict`` as the JSON sidecar, so dates are ISO-8601 text exactly as in

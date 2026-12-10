@@ -23,8 +23,17 @@ from scone.errors import (
     StorageError,
     UnreadableFileError,
 )
-from scone.models import FrameTiming, RecordingStatus
+from scone.fakes import FakeCatalogue, FakeMetadataExtractor, FakeValidator, SequentialIdFactory
+from scone.models import (
+    FrameTiming,
+    IssueCode,
+    RecordingStatus,
+    SearchQuery,
+    ValidationIssue,
+)
 from scone.progress import CancelToken
+from scone.services.import_service import ImportService
+from scone.services.record_service import RecordService
 from scone.storage.export import CSV_COLUMNS, Exporter
 from scone.storage.integrity import copy_with_sha256, sha256_file
 from scone.storage.library import PART_SUFFIX, LibraryStore
@@ -676,3 +685,103 @@ def test_csv_in_missing_folder_gives_plain_message(tmp_path, make_recording):
             [make_recording()], tmp_path / "no" / "such" / "r.csv"
         )
     assert "could not be created" in info.value.user_message
+
+
+# --- End to end: real F4 inside the shared services, with F1-F3 fakes -----------------------
+# These run the same code path as the app (ImportService / RecordService), so they show that
+# F4 fits the frozen services, not just its own tests.
+
+
+class ContentHashingValidator(FakeValidator):
+    """The F1 fake, but with a real content SHA-256 (the fake hashes name + size, which the
+    real store would rightly reject as a mismatch). Stands in for F1 until it lands."""
+
+    def validate(self, path, find_by_checksum, progress=None, cancel=None):
+        result = super().validate(path, find_by_checksum, progress, cancel)
+        if result.sha256 is None:
+            return result
+        sha = sha256_file(path)
+        existing = find_by_checksum(sha)
+        if existing is not None:
+            issue = ValidationIssue(IssueCode.DUPLICATE, f"Already in the library as {existing}.")
+            return dataclasses.replace(result, sha256=sha, issues=(issue,))
+        return dataclasses.replace(result, sha256=sha)
+
+
+@pytest.fixture
+def services(tmp_path, complete_experiment):
+    store = LibraryStore(tmp_path / "lib")
+    catalogue = FakeCatalogue()
+    importer = ImportService(
+        validator=ContentHashingValidator(),
+        extractor=FakeMetadataExtractor(),
+        storage=store,
+        catalogue=catalogue,
+        id_factory=SequentialIdFactory(),
+        clock=lambda: WHEN,
+    )
+    records = RecordService(catalogue, store, Exporter(store), clock=lambda: WHEN)
+    return importer, records, store, complete_experiment
+
+
+def import_file(importer, path, experiment):
+    preview = importer.prepare(path)
+    assert preview.can_import, preview.issues
+    return importer.commit(preview, experiment)
+
+
+def test_end_to_end_import_edit_export(tmp_path, source, services):
+    importer, records, store, experiment = services
+    source_before = source.read_bytes()
+
+    # Import: verified copy + sidecar (with frame timing) + catalogue row.
+    outcome = import_file(importer, source, experiment)
+    assert outcome.success, outcome.message
+    recording = outcome.recording
+    copy = store.absolute_path(recording.library_path)
+    assert copy.read_bytes() == source_before
+    assert recording.library_path.startswith("2026/2026-12-01/")
+    assert store.read_frame_timing(recording) is not None
+    assert source.read_bytes() == source_before  # original untouched
+
+    # Edit: sidecar rewritten, frame timing kept, video untouched.
+    new_details = dataclasses.replace(experiment, pressure_kpa=450.0)
+    updated = records.update_details(recording.recording_id, new_details)
+    sidecar = json.loads(store.sidecar_path(updated).read_text("utf-8"))
+    assert sidecar["experiment"]["pressure_kpa"] == 450.0
+    assert store.read_frame_timing(updated) is not None
+    assert digest(copy) == recording.sha256
+
+    # Export one recording, then the search results as CSV.
+    exported = records.export(recording.recording_id, tmp_path / "out")
+    assert digest(exported) == recording.sha256
+    assert (
+        json.loads((tmp_path / "out" / f"{recording.recording_id}.json").read_text("utf-8"))[
+            "experiment"
+        ]["pressure_kpa"]
+        == 450.0
+    )
+    csv_path = records.export_search_csv(SearchQuery(), tmp_path / "out" / "results.csv")
+    rows = read_csv(csv_path)
+    assert [row["recording_id"] for row in rows] == [recording.recording_id]
+    assert rows[0]["pressure_kpa"] == "450.0"
+
+
+def test_end_to_end_same_file_twice_is_refused(source, services):
+    importer, _, store, experiment = services
+    first = import_file(importer, source, experiment)
+    assert first.success
+    preview = importer.prepare(source)
+    assert not preview.can_import
+    assert first.recording.recording_id in " ".join(i.message for i in preview.issues)
+
+
+def test_end_to_end_full_library_is_reported_and_nothing_saved(tmp_path, source, services):
+    importer, records, store, experiment = services
+    preview = importer.prepare(source)
+    store.ensure_free_space = lambda size: LibraryStore.ensure_free_space(store, 10**18)
+    outcome = importer.commit(preview, experiment)
+    assert not outcome.success
+    assert "full" in outcome.message
+    assert library_files(tmp_path) == []
+    assert records.search(SearchQuery()) == []
