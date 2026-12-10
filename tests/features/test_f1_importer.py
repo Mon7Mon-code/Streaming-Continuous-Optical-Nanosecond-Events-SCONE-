@@ -1,41 +1,81 @@
 """F1 Import and validation: acceptance tests.
 
-Owner: TBD. Remove the skip mark from each test as you make it pass.
-
-You will need synthetic .cine bytes. Write a small helper in this folder (e.g.
-``cine_builder.py``) that writes a 44-byte CINEFILEHEADER, a 40-byte BITMAPINFOHEADER, an
-image-offset table and N fake frames -- see docs/FEATURES.md (F1) for the verified layout.
-Never commit a real lab recording.
+Synthetic .cine files come from ``cine_builder.py``. Never commit a real lab recording.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
+import scone.importer.validator as validator_module
+from scone.errors import OperationCancelledError
 from scone.importer.ids import new_recording_id
 from scone.importer.validator import CineValidator
 from scone.models import RECORDING_ID_PATTERN, IssueCode
+from scone.progress import CancelToken, check_cancelled, report
+from scone.storage import integrity
 
-SKIP = "F1 not implemented"
+from .cine_builder import cine_bytes, write_cine
+
+HASH_CHUNK = 8 * 1024 * 1024
 
 
 def no_duplicates(_sha256: str) -> None:
     return None
 
 
-@pytest.mark.skip(reason=SKIP)
-def test_valid_file_passes_and_has_sha256(tmp_path):
-    path = ...  # build a complete synthetic .cine with your helper
-    result = CineValidator().validate(path, no_duplicates)
-    assert result.ok
-    assert re.fullmatch(r"[0-9a-f]{64}", result.sha256)
-    assert result.expected_size == result.actual_size
+def _stand_in_sha256_file(path, chunk_size=HASH_CHUNK, progress=None, cancel=None):
+    """hashlib stand-in used only while F4's sha256_file is still a stub on main."""
+    total = path.stat().st_size
+    digest = hashlib.sha256()
+    done = 0
+    with path.open("rb") as handle:
+        while True:
+            check_cancelled(cancel)
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+            done += len(chunk)
+            report(progress, done, total, f"Checking {path.name}")
+    if total == 0:
+        report(progress, 0, 0, f"Checking {path.name}")
+    return digest.hexdigest()
 
 
-@pytest.mark.skip(reason=SKIP)
+@pytest.fixture(autouse=True)
+def _sha256_until_f4_lands(tmp_path, monkeypatch):
+    """Use F4's real sha256_file when it exists; otherwise a hashlib stand-in."""
+    probe = tmp_path / "probe.bin"
+    probe.write_bytes(b"x")
+    try:
+        integrity.sha256_file(probe)
+    except NotImplementedError:
+        monkeypatch.setattr(validator_module, "sha256_file", _stand_in_sha256_file)
+    probe.unlink()
+
+
+@pytest.fixture
+def cine(tmp_path):
+    return write_cine(tmp_path / "recording.cine")
+
+
+def test_valid_file_passes_and_has_sha256(cine):
+    result = CineValidator().validate(cine, no_duplicates)
+    assert result.ok, result.issues
+    assert result.sha256 == hashlib.sha256(cine.read_bytes()).hexdigest()
+    assert result.expected_size == result.actual_size == cine.stat().st_size
+
+
+def test_upper_case_extension_is_accepted(tmp_path):
+    path = write_cine(tmp_path / "RECORDING.CINE")
+    assert CineValidator().validate(path, no_duplicates).ok
+
+
 def test_wrong_extension_is_unsupported(tmp_path):
     path = tmp_path / "video.avi"
     path.write_bytes(b"RIFF....")
@@ -44,7 +84,6 @@ def test_wrong_extension_is_unsupported(tmp_path):
     assert result.issues[0].code == IssueCode.UNSUPPORTED_FORMAT
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_cine_extension_without_ci_magic_is_unsupported(tmp_path):
     path = tmp_path / "fake.cine"
     path.write_bytes(b"NOT A CINE FILE")
@@ -54,74 +93,106 @@ def test_cine_extension_without_ci_magic_is_unsupported(tmp_path):
     )
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_missing_file_is_unreadable_not_a_crash(tmp_path):
     result = CineValidator().validate(tmp_path / "gone.cine", no_duplicates)
     assert result.issues[0].code == IssueCode.UNREADABLE
 
 
-@pytest.mark.skip(reason=SKIP)
+def test_folder_named_cine_is_unreadable(tmp_path):
+    folder = tmp_path / "folder.cine"
+    folder.mkdir()
+    assert CineValidator().validate(folder, no_duplicates).issues[0].code == IssueCode.UNREADABLE
+
+
 def test_corrupt_header_is_unreadable(tmp_path):
     path = tmp_path / "corrupt.cine"
     path.write_bytes(b"CI" + b"\xff" * 10)  # header cut short
     assert CineValidator().validate(path, no_duplicates).issues[0].code == IssueCode.UNREADABLE
 
 
-@pytest.mark.skip(reason=SKIP)
-def test_truncated_file_is_incomplete_with_sizes():
-    path = ...  # complete synthetic file with the last 1000 bytes removed
+def test_offset_table_beyond_end_is_unreadable(tmp_path):
+    path = tmp_path / "cut.cine"
+    path.write_bytes(cine_bytes()[:100])  # header intact, offset table missing
+    assert CineValidator().validate(path, no_duplicates).issues[0].code == IssueCode.UNREADABLE
+
+
+def test_truncated_file_is_incomplete_with_sizes(tmp_path):
+    path = tmp_path / "truncated.cine"
+    path.write_bytes(cine_bytes(width=64, height=64)[:-1000])
     result = CineValidator().validate(path, no_duplicates)
     assert result.issues[0].code == IssueCode.INCOMPLETE
     assert result.actual_size == result.expected_size - 1000
-    assert "incomplete" in result.issues[0].message.lower()
+    message = result.issues[0].message.lower()
+    assert "incomplete" in message
+    assert "1.0 kb shorter" in message
 
 
-@pytest.mark.skip(reason=SKIP)
-def test_file_with_extra_bytes_is_incomplete():
-    path = ...  # complete synthetic file with junk appended
+def test_file_cut_before_last_frame_is_incomplete(tmp_path):
+    data = cine_bytes(width=64, height=64)
+    path = tmp_path / "very_short.cine"
+    path.write_bytes(data[: len(data) - 64 * 64 * 2 - 6])  # stops inside last annotation
+    result = CineValidator().validate(path, no_duplicates)
+    assert result.issues[0].code == IssueCode.INCOMPLETE
+    assert not result.ok
+
+
+def test_file_with_extra_bytes_is_incomplete(tmp_path):
+    path = tmp_path / "padded.cine"
+    path.write_bytes(cine_bytes() + b"junk")
     assert CineValidator().validate(path, no_duplicates).issues[0].code == IssueCode.INCOMPLETE
 
 
-@pytest.mark.skip(reason=SKIP)
-def test_duplicate_names_existing_recording():
-    path = ...  # complete synthetic file
-    result = CineValidator().validate(path, lambda sha: "SCN-20261201-143205-7f3a")
+def test_duplicate_names_existing_recording(cine):
+    result = CineValidator().validate(cine, lambda sha: "SCN-20261201-143205-7f3a")
     assert result.issues[0].code == IssueCode.DUPLICATE
     assert "SCN-20261201-143205-7f3a" in result.issues[0].message
+    assert not result.ok
 
 
-@pytest.mark.skip(reason=SKIP)
-def test_file_is_never_modified():
-    path = ...  # complete synthetic file
-    before = (path.read_bytes(), path.stat().st_mtime_ns)
-    CineValidator().validate(path, no_duplicates)
-    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+def test_duplicate_lookup_receives_the_file_sha256(cine):
+    seen = []
+    CineValidator().validate(cine, lambda sha: seen.append(sha))
+    assert seen == [hashlib.sha256(cine.read_bytes()).hexdigest()]
 
 
-@pytest.mark.skip(reason=SKIP)
-def test_progress_reported_while_hashing():
-    path = ...  # synthetic file larger than one hashing chunk
+def test_file_is_never_modified(cine):
+    before = (cine.read_bytes(), cine.stat().st_mtime_ns)
+    CineValidator().validate(cine, no_duplicates)
+    assert (cine.read_bytes(), cine.stat().st_mtime_ns) == before
+
+
+def test_progress_reported_while_hashing(tmp_path):
+    # 3 frames of 3 MiB each: larger than one 8 MiB hashing chunk.
+    path = write_cine(tmp_path / "big.cine", width=1024, height=1536, bytes_per_pixel=2)
+    assert path.stat().st_size > HASH_CHUNK
     calls = []
-    CineValidator().validate(path, no_duplicates, progress=lambda *a: calls.append(a))
-    assert calls and calls[-1][0] == calls[-1][1]
+    result = CineValidator().validate(path, no_duplicates, progress=lambda *a: calls.append(a))
+    assert result.ok
+    assert len(calls) >= 2
+    assert calls[-1][0] == calls[-1][1] == path.stat().st_size
 
 
-@pytest.mark.skip(reason=SKIP)
+def test_cancel_stops_validation(cine):
+    token = CancelToken()
+    token.cancel()
+    with pytest.raises(OperationCancelledError):
+        CineValidator().validate(cine, no_duplicates, cancel=token)
+
+
 def test_new_id_matches_pattern_and_uses_utc():
     london_winter = datetime(2026, 12, 1, 14, 32, 5, tzinfo=UTC)
     tokyo = london_winter.astimezone(timezone(timedelta(hours=9)))
     recording_id = new_recording_id(tokyo)
     assert RECORDING_ID_PATTERN.match(recording_id)
     assert recording_id.startswith("SCN-20261201-143205-")
+    assert re.fullmatch(r"[0-9a-f]{4}", recording_id[-4:])
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_ids_made_in_the_same_second_are_distinct():
     now = datetime(2026, 12, 1, 14, 32, 5, tzinfo=UTC)
     assert len({new_recording_id(now) for _ in range(50)}) > 1
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_naive_datetime_is_rejected():
     with pytest.raises(ValueError):
         new_recording_id(datetime(2026, 12, 1, 14, 32, 5))
