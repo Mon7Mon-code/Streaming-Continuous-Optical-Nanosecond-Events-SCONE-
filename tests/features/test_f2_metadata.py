@@ -60,7 +60,6 @@ def patched_reader(monkeypatch):
     return install
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_all_fields_are_mapped(patched_reader):
     patched_reader(fake_metadata())
     camera = CineMetadataExtractor().extract(Path("x.cine"))
@@ -75,7 +74,6 @@ def test_all_fields_are_mapped(patched_reader):
     assert camera.software_version == "804"
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_trigger_time_is_decoded_to_utc(patched_reader):
     patched_reader(fake_metadata())
     trigger = CineMetadataExtractor().extract(Path("x.cine")).trigger_time_utc
@@ -83,7 +81,19 @@ def test_trigger_time_is_decoded_to_utc(patched_reader):
     assert trigger.replace(microsecond=0) == datetime(2026, 2, 6, 18, 15, 19, tzinfo=UTC)
 
 
-@pytest.mark.skip(reason=SKIP)
+@pytest.mark.parametrize("raw", [0, None])
+def test_unknown_trigger_time_becomes_none(patched_reader, raw):
+    patched_reader(fake_metadata(TriggerTime=raw))
+    assert CineMetadataExtractor().extract(Path("x.cine")).trigger_time_utc is None
+
+
+def test_malformed_value_becomes_plain_language_error(patched_reader):
+    patched_reader(fake_metadata(ImWidth="not a number"))
+    with pytest.raises(MetadataExtractionError) as info:
+        CineMetadataExtractor().extract(Path("x.cine"))
+    assert "not a number" in (info.value.detail or "")
+
+
 def test_missing_attributes_become_none(patched_reader):
     metadata = fake_metadata()
     del metadata.PostTrigger
@@ -95,7 +105,6 @@ def test_missing_attributes_become_none(patched_reader):
     assert camera.description is None
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_reader_failure_becomes_plain_language_error(patched_reader):
     patched_reader(error=OSError("bad header"))
     with pytest.raises(MetadataExtractionError) as info:
@@ -103,7 +112,6 @@ def test_reader_failure_becomes_plain_language_error(patched_reader):
     assert "bad header" in (info.value.detail or "")
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_frames_are_never_loaded(patched_reader, monkeypatch):
     import cinereader
 

@@ -21,8 +21,11 @@ and 30359.cine, read-only):
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from scone.errors import MetadataExtractionError
 from scone.models import CameraMetadata, FrameTiming
 
 #: How each CameraMetadata field maps to a cinereader 1.4.3 MetaData attribute.
@@ -81,7 +84,13 @@ class CineMetadataExtractor:
             tests/integration/test_sample_cine.py); missing attributes become None;
             frame data is never loaded; the file is never modified.
         """
-        raise NotImplementedError("F2: owner TBD")
+        import cinereader
+
+        try:
+            md = cinereader.read_metadata(str(path))
+            return _camera_metadata_from(md)
+        except Exception as error:
+            raise MetadataExtractionError(detail=f"{path.name}: {error!r}") from error
 
     def extract_frame_timing(self, path: Path) -> FrameTiming | None:
         """Read per-frame times relative to the trigger (stored in the sidecar only).
@@ -108,3 +117,59 @@ class CineMetadataExtractor:
             a warning and continues without timestamps.
         """
         raise NotImplementedError("F2: owner TBD")
+
+
+def _camera_metadata_from(md: Any) -> CameraMetadata:
+    """Map a cinereader MetaData object to CameraMetadata (see CINEREADER_FIELD_MAP)."""
+
+    def attr(field: str) -> Any:
+        return getattr(md, CINEREADER_FIELD_MAP[field][0], None)
+
+    return CameraMetadata(
+        frame_rate_fps=_as_float(attr("frame_rate_fps")),
+        exposure_us=_as_float(attr("exposure_us")),
+        width_px=_as_int(attr("width_px")),
+        height_px=_as_int(attr("height_px")),
+        bit_depth=_as_int(attr("bit_depth")),
+        storage_bits_per_pixel=_as_int(attr("storage_bits_per_pixel")),
+        frames_saved=_as_int(attr("frames_saved")),
+        frames_recorded=_as_int(attr("frames_recorded")),
+        first_frame_number=_as_int(attr("first_frame_number")),
+        post_trigger_frames=_as_int(attr("post_trigger_frames")),
+        trigger_time_utc=_decode_trigger_time(attr("trigger_time_utc")),
+        camera_serial=_as_text(attr("camera_serial")),
+        camera_model=_as_text(attr("camera_model")),
+        software_version=_as_text(attr("software_version")),
+        description=None,
+    )
+
+
+def _as_int(value: Any) -> int | None:
+    return None if value is None else int(value)
+
+
+def _as_float(value: Any) -> float | None:
+    return None if value is None else float(value)
+
+
+def _as_text(value: Any) -> str | None:
+    """Return the value as stripped text; an unknown or empty value becomes None."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _decode_trigger_time(value: Any) -> datetime | None:
+    """Decode a Phantom TIME64 value to timezone-aware UTC.
+
+    The high 32 bits are whole seconds since 1970 (UTC); the low 32 bits are a binary
+    fraction of a second. A missing or zero value means "unknown" and gives None.
+    Do not use ``TriggerTime_displ``: cinereader 1.4.3 drops leading zeros from its
+    microseconds (36.057993 s is shown as "36.57993").
+    """
+    if not value:
+        return None
+    raw = int(value)
+    seconds = (raw >> 32) + (raw & 0xFFFFFFFF) / 2**32
+    return datetime.fromtimestamp(seconds, tz=UTC)
