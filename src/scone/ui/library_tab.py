@@ -7,10 +7,11 @@ The constructor signature is used by main_window.py and must not change.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QTableWidget,
@@ -39,9 +41,21 @@ from PySide6.QtWidgets import (
 
 from scone.errors import SconeError
 from scone.fields import EXPERIMENT_FIELDS, SEARCHABLE_NUMERIC_FIELDS, FieldKind
-from scone.models import NumericRange, Recording, RecordingStatus, SearchQuery
+from scone.models import (
+    ExperimentMetadata,
+    IssueSeverity,
+    NumericRange,
+    Recording,
+    RecordingStatus,
+    SearchQuery,
+)
 from scone.services import RecordService
-from scone.ui.experiment_form import CAMERA_ROWS, OptionalDateEdit, format_camera
+from scone.ui.experiment_form import (
+    CAMERA_ROWS,
+    ExperimentForm,
+    OptionalDateEdit,
+    format_camera,
+)
 from scone.ui.workers import WorkerRunner
 
 StatusReporter = Callable[[str, bool | None], None]
@@ -168,6 +182,11 @@ def format_experiment_value(kind: FieldKind, value: object, unit: str | None) ->
     return str(value)
 
 
+def _split_checksum(sha256: str) -> str:
+    """Show a 64-character checksum on two lines so it fits the window."""
+    return f"{sha256[:32]}\n{sha256[32:]}" if len(sha256) > 32 else sha256
+
+
 def _local(when) -> str:
     return when.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -176,6 +195,22 @@ def _parse_bound(text: str) -> float | None:
     """Empty -> None; "1,5" or "1.5" -> 1.5. Raises ValueError for anything else."""
     text = text.strip()
     return float(text.replace(",", ".")) if text else None
+
+
+#: Text of the copy button (it briefly says "✓ Copied" after a click).
+COPY_BUTTON_TEXT = "Copy file location"
+
+
+def confirm_discard(parent: QWidget) -> bool:
+    """Ask before throwing away edits that were not saved. True = discard them."""
+    answer = QMessageBox.question(
+        parent,
+        "Discard changes?",
+        "You changed the experiment details but did not save them. Discard the changes?",
+        QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+        QMessageBox.StandardButton.Cancel,
+    )
+    return answer == QMessageBox.StandardButton.Discard
 
 
 class RecordingDetailsDialog(QDialog):
@@ -188,7 +223,7 @@ class RecordingDetailsDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Recording details")
-        self.resize(560, 720)
+        self._fit_to_screen(parent)
         self.title = QLabel("")
         self.title.setWordWrap(True)
         self.title.setStyleSheet("font-weight: bold;")
@@ -210,22 +245,54 @@ class RecordingDetailsDialog(QDialog):
         experiment_rows = [(f"experiment.{s.name}", s.label) for s in EXPERIMENT_FIELDS]
         camera_rows = [(f"camera.{key}", label) for key, label in CAMERA_ROWS]
 
-        self.copy_path_button = QPushButton("Copy path")
-        self.copy_path_button.setToolTip("Copy where the stored .cine file is, to paste elsewhere.")
-        self.open_folder_button = QPushButton("Open containing folder")
-        self.open_folder_button.setToolTip("Show the stored .cine file and its .json in Explorer.")
+        self.copy_path_button = QPushButton(COPY_BUTTON_TEXT)
+        self.copy_path_button.setToolTip(
+            "Copies where this recording's .cine file is stored in the library, so you can "
+            "paste it into MATLAB, Python or an email."
+        )
+        self.open_folder_button = QPushButton("Show file in folder")
+        self.open_folder_button.setToolTip(
+            "Opens the library folder that holds this recording's .cine file and its .json "
+            "details file, in File Explorer."
+        )
         close_button = QPushButton("Close")
+        close_button.setToolTip("Close this window.")
         close_button.clicked.connect(self.close)
+        self.edit_button = QPushButton("Edit details")
+        self.edit_button.setToolTip(
+            "Change or complete the experiment details. The video file itself is never changed."
+        )
+        self.save_button = QPushButton("Save changes")
+        self.save_button.setToolTip("Save the experiment details. The video file is never changed.")
+        self.cancel_edit_button = QPushButton("Cancel editing")
+        self.cancel_edit_button.setToolTip("Go back without saving your changes.")
+        self.save_button.hide()
+        self.cancel_edit_button.hide()
         buttons = QHBoxLayout()
         buttons.addWidget(self.copy_path_button)
         buttons.addWidget(self.open_folder_button)
         buttons.addStretch(1)
+        buttons.addWidget(self.edit_button)
+        buttons.addWidget(self.save_button)
+        buttons.addWidget(self.cancel_edit_button)
         buttons.addWidget(close_button)
+        self.message_label = QLabel("")
+        self.message_label.setWordWrap(True)
+        #: The details as they were when editing started (None when not editing).
+        self._original: ExperimentMetadata | None = None
 
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.addWidget(self.title)
-        content_layout.addWidget(section("Experiment details", experiment_rows))
+        self.experiment_box = section("Experiment details", experiment_rows)
+        content_layout.addWidget(self.experiment_box)
+        # Editing: the same details as a form (hidden until "Edit details" is pressed).
+        self.form = ExperimentForm()
+        self.form.set_camera_visible(False)
+        self.form.missing_hint = (
+            "You can still save; the record stays marked as incomplete until they are filled in."
+        )
+        self.form.hide()
+        content_layout.addWidget(self.form)
         content_layout.addWidget(section("Recording", list(RECORDING_ROWS)))
         content_layout.addWidget(section("Camera settings", camera_rows))
         content_layout.addStretch(1)
@@ -234,8 +301,73 @@ class RecordingDetailsDialog(QDialog):
         scroll.setWidget(content)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(scroll, 1)
+        # Title and buttons stay at the top, outside the scrolling part, so they are
+        # always visible however small the screen is.
+        layout.addWidget(self.title)
         layout.addLayout(buttons)
+        layout.addWidget(self.message_label)
+        layout.addWidget(scroll, 1)
+
+    def _fit_to_screen(self, parent: QWidget | None) -> None:
+        """Open at a comfortable size, but never taller or wider than the screen."""
+        screen = (
+            parent.screen() if parent is not None else None
+        ) or QGuiApplication.primaryScreen()
+        width, height = 620, 760
+        if screen is not None:
+            available = screen.availableGeometry()
+            width = min(width, int(available.width() * 0.9))
+            height = min(height, int(available.height() * 0.85))
+        self.resize(width, height)
+
+    @property
+    def editing(self) -> bool:
+        return self._original is not None
+
+    def has_unsaved_changes(self) -> bool:
+        return self.editing and self.form.get_experiment() != self._original
+
+    def start_editing(self, experiment: ExperimentMetadata) -> None:
+        """Swap the read-only experiment details for a form pre-filled with them."""
+        self._original = experiment
+        self.form.set_experiment(experiment)
+        self.form.setEnabled(True)
+        self.experiment_box.hide()
+        self.form.show()
+        self.edit_button.hide()
+        self.save_button.show()
+        self.save_button.setEnabled(True)
+        self.cancel_edit_button.show()
+        self.show_message("Change the details, then press Save changes.", None)
+
+    def stop_editing(self) -> None:
+        """Back to the read-only view (unsaved changes are dropped)."""
+        self._original = None
+        self.form.hide()
+        self.experiment_box.show()
+        self.save_button.hide()
+        self.cancel_edit_button.hide()
+        self.edit_button.show()
+
+    def flash_copied(self) -> None:
+        """Show "✓ Copied" on the copy button for two seconds."""
+        button = self.copy_path_button
+        button.setText("✓ Copied")
+        QTimer.singleShot(2000, lambda: button.setText(COPY_BUTTON_TEXT))
+
+    def show_message(self, text: str, ok: bool | None) -> None:
+        colour = {True: "#1b7a1b", False: "#b00020", None: ""}[ok]
+        self.message_label.setStyleSheet(f"color: {colour};" if colour else "")
+        self.message_label.setText(text)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        """Closing the window while editing asks before losing changes."""
+        if self.has_unsaved_changes() and not confirm_discard(self):
+            event.ignore()
+            return
+        self.stop_editing()
+        self.show_message("", None)
+        super().closeEvent(event)
 
     def fill(self, recording: Recording, stored_path: Path | None) -> None:
         """Show ``recording``. ``stored_path`` is where its .cine is (None if unknown)."""
@@ -261,7 +393,7 @@ class RecordingDetailsDialog(QDialog):
                 "imported": _local(recording.imported_at_utc),
                 "updated": _local(recording.updated_at_utc),
                 "size": format_size(recording.file_size_bytes),
-                "sha256": recording.sha256,
+                "sha256": _split_checksum(recording.sha256),
                 "location": str(stored_path) if stored_path is not None else recording.library_path,
             }
         )
@@ -283,7 +415,7 @@ class LibraryTab(QWidget):
     ranges, status) on top; a results table (ID, local import time, date, operator, sample,
     pressure, frequency, frame rate, resolution, status) with DETAILS_INCOMPLETE rows clearly
     flagged; a detail panel with all metadata, "Edit details", "Export...", "Export results
-    as CSV...", "Open containing folder" and "Copy path" buttons.
+    as CSV...", "Show file in folder" and "Copy file location" buttons.
 
     Show times in LOCAL time (models store UTC): ``dt.astimezone()``.
 
@@ -622,15 +754,37 @@ class LibraryTab(QWidget):
 
     def show_details(self, recording: Recording) -> None:
         """Fill the details window for one recording and bring it to the front."""
+        dialog = self.details_dialog
+        if dialog is None:
+            dialog = self.details_dialog = RecordingDetailsDialog(self)
+            dialog.copy_path_button.clicked.connect(self.copy_path)
+            dialog.open_folder_button.clicked.connect(self.open_folder)
+            dialog.edit_button.clicked.connect(
+                lambda: self.shown_recording and self.edit_details(self.shown_recording)
+            )
+            dialog.save_button.clicked.connect(self.save_edits)
+            dialog.cancel_edit_button.clicked.connect(self.cancel_edit)
+        switching = (
+            self.shown_recording is not None
+            and self.shown_recording.recording_id != recording.recording_id
+        )
+        if switching and dialog.editing:
+            if dialog.has_unsaved_changes() and not confirm_discard(dialog):
+                return
+            dialog.stop_editing()
+        if switching:
+            dialog.show_message("", None)
         self.shown_recording = recording
-        if self.details_dialog is None:
-            self.details_dialog = RecordingDetailsDialog(self)
-            self.details_dialog.copy_path_button.clicked.connect(self.copy_path)
-            self.details_dialog.open_folder_button.clicked.connect(self.open_folder)
-        self.details_dialog.fill(recording, self._stored_path(recording))
+        dialog.fill(recording, self._stored_path(recording))
         self.details_dialog.show()
         self.details_dialog.raise_()
         self.details_dialog.activateWindow()
+
+    def _tell(self, text: str, ok: bool | None) -> None:
+        """Show a message in the status bar and, if it is open, in the details window."""
+        self.show_status(text, ok)
+        if self.details_dialog is not None and self.details_dialog.isVisible():
+            self.details_dialog.show_message(text, ok)
 
     def copy_path(self) -> None:
         """Copy the selected recording's stored file path to the clipboard."""
@@ -639,24 +793,35 @@ class LibraryTab(QWidget):
         if path is None:
             return
         QGuiApplication.clipboard().setText(str(path))
-        self.show_status(f"Copied the path of {recording.recording_id}: {path}", True)
+        self._tell(f"✓ Copied to the clipboard: {path}", True)
+        if self.details_dialog is not None:
+            self.details_dialog.flash_copied()
 
     def open_folder(self) -> None:
-        """Open the folder holding the selected recording in Explorer / Finder."""
+        """Show the selected recording's .cine file in File Explorer (Finder on a Mac)."""
         recording = self.shown_recording
         path = self._stored_path(recording) if recording is not None else None
         if path is None:
             return
         folder = path.parent
         if not folder.is_dir():
-            self.show_status(
-                f"The folder {folder} cannot be found. Is the library drive connected?", False
+            self._tell(
+                f"The folder {folder} does not exist on this computer, so it cannot be shown. "
+                "If the library is on a shared drive, check that it is connected. (When SCONE "
+                "runs with --fake-backend, nothing is saved to disk, so there is no folder.)",
+                False,
             )
             return
-        if QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
-            self.show_status(f"Opened {folder}", True)
+        if sys.platform == "win32" and path.is_file():
+            # Opens Explorer with the .cine file selected.
+            opened = QProcess.startDetached("explorer.exe", ["/select,", str(path)])
+            opened = opened[0] if isinstance(opened, tuple) else opened
         else:
-            self.show_status(f"The folder {folder} could not be opened.", False)
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        if opened:
+            self._tell(f"Opened {folder}", True)
+        else:
+            self._tell(f"The folder {folder} could not be opened.", False)
 
     # ----------------------------------------------------------------------------------
     # Next pieces
@@ -665,7 +830,85 @@ class LibraryTab(QWidget):
     def edit_details(self, recording: Recording) -> None:
         """Open an ExperimentForm pre-filled with the recording's details; save with
         RecordService.update_details. Image data is never modified."""
-        raise NotImplementedError("F5: coming in a later piece")
+        self.show_details(recording)
+        if (
+            self.shown_recording is None
+            or self.shown_recording.recording_id != recording.recording_id
+        ):
+            return  # the user chose to keep editing another recording
+        dialog = self.details_dialog
+        dialog.start_editing(recording.experiment)
+        # Suggest operators and samples already in the library while typing.
+        for name in ("operator", "sample_type"):
+            self.workers.start(
+                lambda _progress, _cancel, n=name: self.record_service.distinct_values(n),
+                on_finished=lambda values, n=name: dialog.form.set_suggestions(n, values),
+            )
+
+    def cancel_edit(self) -> None:
+        """Stop editing without saving."""
+        dialog = self.details_dialog
+        if dialog is None or not dialog.editing:
+            return
+        if dialog.has_unsaved_changes() and not confirm_discard(dialog):
+            return
+        dialog.stop_editing()
+        dialog.show_message("Nothing was changed.", None)
+
+    def save_edits(self) -> None:
+        """Save the edited experiment details in the background (the video is not touched)."""
+        dialog = self.details_dialog
+        recording = self.shown_recording
+        if dialog is None or recording is None or not dialog.editing:
+            return
+        experiment = dialog.form.get_experiment()
+        errors = [i for i in dialog.form.validation_issues() if i.severity == IssueSeverity.ERROR]
+        if errors:
+            dialog.show_message(f"Please fix: {errors[0].message}", False)
+            self.show_status(f"Not saved. {errors[0].message}", False)
+            return
+        if not dialog.has_unsaved_changes():
+            dialog.stop_editing()
+            dialog.show_message("Nothing was changed.", None)
+            return
+        recording_id = recording.recording_id
+        dialog.save_button.setEnabled(False)
+        dialog.form.setEnabled(False)
+        dialog.show_message("Saving…", None)
+        self.show_status(f"Saving the details of {recording_id}…", None)
+        self.workers.start(
+            lambda _progress, _cancel: self.record_service.update_details(recording_id, experiment),
+            on_finished=self._on_saved,
+            on_failed=lambda message: self._on_save_failed(recording_id, message),
+        )
+
+    def _on_saved(self, updated: Recording) -> None:
+        self.recordings[updated.recording_id] = updated
+        dialog = self.details_dialog
+        if dialog is not None and self.shown_recording is not None:
+            if self.shown_recording.recording_id == updated.recording_id:
+                dialog.stop_editing()
+                self.shown_recording = updated
+                dialog.fill(updated, self._stored_path(updated))
+        if updated.status == RecordingStatus.DETAILS_INCOMPLETE:
+            message = (
+                f"Saved the details of {updated.recording_id}. Some required details are still "
+                "missing (marked ⚠)."
+            )
+        else:
+            message = f"Saved the details of {updated.recording_id}. The record is complete."
+        if dialog is not None:
+            dialog.show_message(message, True)
+        self.show_status(message, True)
+        self.refresh()
+
+    def _on_save_failed(self, recording_id: str, message: str) -> None:
+        dialog = self.details_dialog
+        if dialog is not None and dialog.editing:
+            dialog.save_button.setEnabled(True)
+            dialog.form.setEnabled(True)
+            dialog.show_message(f"Not saved. {message}", False)
+        self.show_status(f"The details of {recording_id} were not saved. {message}", False)
 
     def export_selected(self) -> None:
         """Ask for a destination folder (the user stays in control) and export a new copy."""

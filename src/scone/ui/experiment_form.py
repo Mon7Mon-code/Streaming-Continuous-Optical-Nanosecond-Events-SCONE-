@@ -171,10 +171,16 @@ class ExperimentForm(QWidget):
         super().__init__(parent)
         self.setLocale(ENGLISH)
         self._loading = False  # True while set_experiment fills the inputs
+        #: Shown after the list of missing required details (says what happens next).
+        self.missing_hint = (
+            "The file can still be imported, and you can complete the details later in "
+            "the Library tab."
+        )
 
         # Camera settings (read-only).
         self.camera_labels: dict[str, QLabel] = {}
         camera_box = QGroupBox("Camera settings (read from the file)")
+        self.camera_box = camera_box
         camera_layout = QFormLayout(camera_box)
         for key, title in CAMERA_ROWS:
             label = QLabel("")
@@ -193,7 +199,7 @@ class ExperimentForm(QWidget):
             self.inputs[spec.name] = widget
             label = f"{spec.label} *" if spec.required else spec.label
             details_layout.addRow(f"{label}:", row)
-        hint = QLabel("* needed for a complete record. You can still import without them.")
+        hint = QLabel("* needed for a complete record.")
         hint.setStyleSheet("color: gray;")
         details_layout.addRow(hint)
 
@@ -275,6 +281,10 @@ class ExperimentForm(QWidget):
     # Public API
     # ----------------------------------------------------------------------------------
 
+    def set_camera_visible(self, visible: bool) -> None:
+        """Show or hide the camera settings part (hidden where they are shown elsewhere)."""
+        self.camera_box.setVisible(visible)
+
     def set_camera(self, camera: CameraMetadata | None) -> None:
         """Show camera settings read from the file (read-only; None clears the panel)."""
         values = format_camera(camera) if camera is not None else {}
@@ -344,8 +354,7 @@ class ExperimentForm(QWidget):
             self.issues_label.setStyleSheet("color: #b00020;")
         elif missing:
             self.issues_label.setText(
-                "Not filled in yet: " + " ".join(missing) + " The file can still be imported, "
-                "and you can complete the details later in the Library tab."
+                "Not filled in yet: " + " ".join(missing) + " " + self.missing_hint
             )
             self.issues_label.setStyleSheet("color: #8a6100;")
         else:

@@ -11,15 +11,18 @@ import threading
 import pytest
 from PySide6.QtCore import QDate, QLocale, QPoint, Qt
 from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtWidgets import QScrollArea
 
 from scone.app import build_fake_backend
 from scone.config import AppConfig
 from scone.fields import EXPERIMENT_FIELDS, FieldKind
 from scone.models import IssueSeverity, RecordingStatus, SearchQuery
+from scone.ui import library_tab
 from scone.ui.experiment_form import INVALID_STYLE, ExperimentForm
 from scone.ui.library_tab import (
     COLUMNS,
     COMPLETE_TEXT,
+    COPY_BUTTON_TEXT,
     INCOMPLETE_COLOUR,
     INCOMPLETE_TEXT,
     MISSING_TEXT,
@@ -342,8 +345,13 @@ def test_selecting_a_recording_shows_its_details(window, qtbot):
     assert tab.shown_recording == recording
     assert tab.details_dialog.detail_labels["recording_id"].text() == recording.recording_id
     assert tab.details_dialog.detail_labels["camera.frame_rate"].text() == "180,000 fps"
-    assert recording.sha256 in tab.details_dialog.detail_labels["sha256"].text()
+    assert tab.details_dialog.detail_labels["sha256"].text().replace("\n", "") == recording.sha256
     assert tab.details_dialog.isVisible()
+    screen = tab.details_dialog.screen().availableGeometry()
+    assert tab.details_dialog.height() <= screen.height(), "the window fits on the screen"
+    # The action buttons are outside the scrolling part, so they are always visible.
+    scroll = tab.details_dialog.findChild(QScrollArea)
+    assert not scroll.isAncestorOf(tab.details_dialog.edit_button)
     assert tab.details_dialog.copy_path_button.isEnabled()
 
 
@@ -379,6 +387,11 @@ def test_copy_path_puts_the_stored_file_path_on_the_clipboard(window, qtbot):
     expected = str(tab.record_service.absolute_path(recording))
     assert QGuiApplication.clipboard().text() == expected
     assert "Copied" in window.status_label.text()
+    assert expected in tab.details_dialog.message_label.text()
+    assert tab.details_dialog.copy_path_button.text() == "✓ Copied"
+    qtbot.waitUntil(
+        lambda: tab.details_dialog.copy_path_button.text() == COPY_BUTTON_TEXT, timeout=4000
+    )
 
 
 def test_open_folder_explains_a_missing_folder(window, qtbot, monkeypatch):
@@ -387,7 +400,8 @@ def test_open_folder_explains_a_missing_folder(window, qtbot, monkeypatch):
     tab, recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
     tab.open_folder()  # the fake library folder does not exist on disk
     assert opened == []
-    assert "cannot be found" in window.status_label.text()
+    assert "does not exist" in window.status_label.text()
+    assert "does not exist" in tab.details_dialog.message_label.text(), "said in the window too"
     folder = tab.record_service.absolute_path(recording).parent
     folder.mkdir(parents=True)
     tab.open_folder()
@@ -420,6 +434,85 @@ def test_import_selected_is_disabled_for_a_bad_file(window, qtbot, make_cine_fil
     tab.import_selected()
     assert not tab.importing
     assert "cannot be imported" in window.status_label.text()
+
+
+def test_completing_missing_details_saves_them(window, qtbot, complete_experiment):
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.DETAILS_INCOMPLETE)
+    dialog = tab.details_dialog
+    assert dialog.edit_button.text() == "Edit details"
+    for button in (dialog.edit_button, dialog.copy_path_button, dialog.open_folder_button):
+        assert button.toolTip(), f"{button.text()} needs a tooltip explaining it"
+    tab.edit_details(recording)
+    assert dialog.editing and dialog.form.isVisible()
+    assert dialog.form.get_experiment() == recording.experiment, "form starts with saved values"
+    dialog.form.set_experiment(complete_experiment)
+    tab.save_edits()
+    qtbot.waitUntil(lambda: not dialog.editing, timeout=5000)
+    saved = tab.record_service.get(recording.recording_id)
+    assert saved.experiment == complete_experiment
+    assert saved.status == RecordingStatus.STORED
+    assert "complete" in dialog.message_label.text()
+    assert tab.shown_recording == saved
+    assert dialog.detail_labels["experiment.operator"].text() == complete_experiment.operator
+    window.workers.wait_for_done(5000)
+
+
+def test_invalid_edit_is_not_saved(window, qtbot):
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
+    tab.edit_details(recording)
+    dialog = tab.details_dialog
+    number_spec = next(spec for spec in EXPERIMENT_FIELDS if spec.kind == FieldKind.NUMBER)
+    dialog.form.inputs[number_spec.name].setText("abc")
+    tab.save_edits()
+    assert dialog.editing
+    assert "Please fix" in dialog.message_label.text()
+    assert tab.record_service.get(recording.recording_id) == recording
+    dialog.stop_editing()
+    window.workers.wait_for_done(5000)
+
+
+def test_unsaved_edits_are_not_lost_without_asking(window, qtbot, monkeypatch):
+    answers = []
+    monkeypatch.setattr(library_tab, "confirm_discard", lambda parent: answers.pop(0))
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
+    tab.edit_details(recording)
+    dialog = tab.details_dialog
+    dialog.form.inputs["operator"].setText("Someone Else")
+
+    answers.append(False)  # "Cancel": keep editing
+    tab.cancel_edit()
+    assert dialog.editing
+
+    other_row = 1 - tab.table.currentRow()
+    tab.table.selectRow(other_row)
+    answers.append(False)  # opening another recording also asks
+    tab.open_selected()
+    assert dialog.editing and tab.shown_recording == recording
+
+    answers.append(True)  # "Discard"
+    tab.cancel_edit()
+    assert not dialog.editing
+    assert tab.record_service.get(recording.recording_id) == recording
+    window.workers.wait_for_done(5000)
+
+
+def test_importing_the_same_file_again_is_refused_as_a_duplicate(
+    window, qtbot, make_cine_file, complete_experiment
+):
+    tab = window.import_tab
+    path = make_cine_file()
+    tab.add_files([path])
+    _wait_until_ready(qtbot, tab, 1)
+    tab.start_queue()
+    qtbot.waitUntil(lambda: "imported as" in window.status_label.text(), timeout=5000)
+    recording_id = tab.results_list.item(0).text().split("imported as ")[1].split()[0].rstrip(",.")
+
+    tab.add_files([path])  # the same file again
+    _wait_until_ready(qtbot, tab, 1)
+    assert "Cannot be imported" in tab.queue_list.item(0).text()
+    assert "already in the library" in window.status_label.text()
+    assert recording_id in window.status_label.text(), "the message names the existing record"
+    assert not tab.import_button.isEnabled() and not tab.import_selected_button.isEnabled()
 
 
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):
