@@ -81,8 +81,23 @@ STATUS_CHOICES: tuple[tuple[str, RecordingStatus | None], ...] = (
 )
 
 
+def _experiment_column(spec) -> tuple[str, Callable[[Recording], object]]:
+    """A table column for one experiment field, built from its FieldSpec."""
+    heading = f"{spec.label} ({spec.unit})" if spec.unit else spec.label
+
+    def value_of(recording: Recording) -> object:
+        value = getattr(recording.experiment, spec.name)
+        if spec.kind == FieldKind.NUMBER:
+            return value  # stays a number so it sorts as one
+        return format_experiment_value(spec.kind, value, spec.unit)
+
+    return heading, value_of
+
+
 #: Table columns: (heading, function giving the cell value). Numbers stay numbers so that
-#: clicking a heading sorts them as numbers (see SortableItem).
+#: clicking a heading sorts them as numbers (see SortableItem). The experiment columns come
+#: from ``EXPERIMENT_FIELDS`` (long notes are left out of the table), so when the fields
+#: change in fields.py the table follows.
 COLUMNS: tuple[tuple[str, Callable[[Recording], object]], ...] = (
     ("ID", lambda r: r.recording_id),
     (
@@ -93,14 +108,7 @@ COLUMNS: tuple[tuple[str, Callable[[Recording], object]], ...] = (
     ),
     ("File", lambda r: r.original_filename),
     ("Imported (local)", lambda r: r.imported_at_utc.astimezone().strftime("%Y-%m-%d %H:%M")),
-    (
-        "Experiment date",
-        lambda r: r.experiment.experiment_date.isoformat() if r.experiment.experiment_date else "",
-    ),
-    ("Operator", lambda r: r.experiment.operator or ""),
-    ("Sample", lambda r: r.experiment.sample_type or ""),
-    ("Pressure (kPa)", lambda r: r.experiment.pressure_kpa),
-    ("Frequency (MHz)", lambda r: r.experiment.frequency_mhz),
+    *(_experiment_column(spec) for spec in EXPERIMENT_FIELDS if spec.kind != FieldKind.LONG_TEXT),
     ("Frame rate (fps)", lambda r: r.camera.frame_rate_fps),
     (
         "Resolution",
@@ -110,7 +118,6 @@ COLUMNS: tuple[tuple[str, Callable[[Recording], object]], ...] = (
             else ""
         ),
     ),
-    ("Tags", lambda r: ", ".join(r.experiment.tags)),
 )
 
 #: Columns used by the code (indexes into COLUMNS).

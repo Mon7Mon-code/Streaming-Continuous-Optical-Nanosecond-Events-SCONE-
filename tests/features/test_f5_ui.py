@@ -670,6 +670,18 @@ def test_details_can_be_copied_to_all_files(window, qtbot, make_cine_file, compl
     assert tab.form.get_experiment() == complete_experiment
 
 
+def test_library_columns_follow_the_field_list(window, qtbot):
+    headings = [heading for heading, _ in COLUMNS]
+    for spec in EXPERIMENT_FIELDS:
+        if spec.kind != FieldKind.LONG_TEXT:
+            assert any(h.startswith(spec.label) for h in headings), spec.name
+    window.library_tab.apply_search(SearchQuery(text="30359.cine"))
+    rows = _library_rows(qtbot, window, 2)
+    complete = rows.index(next(r for r in rows if r.status == RecordingStatus.STORED))
+    texts = [window.library_tab.table.item(complete, c).text() for c in range(len(COLUMNS))]
+    assert "SonoVue" in texts and "2026-02-06" in texts
+
+
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):
     window.import_tab.add_files([make_cine_file()])
     assert window.workers.active_count >= 1, "work must run through window.workers"
