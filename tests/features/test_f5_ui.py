@@ -51,12 +51,27 @@ def test_empty_form_reports_missing_fields_as_warnings(qtbot):
     assert form.validation_issues()
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_adding_a_file_shows_its_camera_settings(window, qtbot, make_cine_file):
     window.import_tab.add_files([make_cine_file()])
-    # TODO(F5): wait for the preview, then assert your camera panel shows the fake values,
-    # e.g. qtbot.waitUntil(lambda: window.import_tab.frame_rate_label.text() == "180,000 fps")
-    pytest.fail("F5: write the assertion for your camera settings panel")
+    tab = window.import_tab
+    qtbot.waitUntil(lambda: tab.frame_rate_label.text() == "180,000 fps", timeout=5000)
+    assert tab.camera_labels["exposure"].text() == "0.4 µs"
+    assert tab.camera_labels["resolution"].text() == "512 × 384 px"
+    assert "Ready to import" in tab.queue_list.item(0).text()
+
+
+def test_adding_a_file_shows_checking_first(window, qtbot, make_cine_file):
+    window.import_tab.add_files([make_cine_file()])
+    assert "Checking" in window.import_tab.queue_list.item(0).text()
+    window.workers.wait_for_done(5000)
+
+
+def test_same_file_is_not_queued_twice(window, qtbot, make_cine_file):
+    path = make_cine_file()
+    window.import_tab.add_files([path])
+    window.import_tab.add_files([path])
+    assert window.import_tab.queue_list.count() == 1
+    window.workers.wait_for_done(5000)
 
 
 @pytest.mark.skip(reason=SKIP)
@@ -67,10 +82,12 @@ def test_import_shows_success_in_status_bar(window, qtbot, make_cine_file, compl
     qtbot.waitUntil(lambda: "imported as" in window.status_label.text(), timeout=5000)
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_failed_check_is_shown_and_cannot_be_imported(window, qtbot, make_cine_file):
     window.import_tab.add_files([make_cine_file("notes.txt")])
     qtbot.waitUntil(lambda: "not supported" in window.status_label.text(), timeout=5000)
+    assert "Cannot be imported" in window.import_tab.queue_list.item(0).text()
+    preview = window.import_tab.previews[make_cine_file("notes.txt")]
+    assert preview is not None and not preview.can_import
 
 
 @pytest.mark.skip(reason=SKIP)
@@ -88,7 +105,7 @@ def test_library_search_filters_rows(window, qtbot):
     pytest.fail("F5: assert the table shows one row")
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):
     window.import_tab.add_files([make_cine_file()])
     assert window.workers.active_count >= 1, "work must run through window.workers"
+    window.workers.wait_for_done(5000)
