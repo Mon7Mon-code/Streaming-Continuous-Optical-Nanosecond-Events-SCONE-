@@ -202,6 +202,17 @@ class ImportTab(QWidget):
         details_layout = QVBoxLayout()
         details_layout.addWidget(self.check_label)
         details_layout.addWidget(self.form)
+        self.apply_all_button = QPushButton("Use these details for all files")
+        self.apply_all_button.setToolTip(
+            "Copy the details above to every other file in the list that can be imported, "
+            "e.g. for several scans from one session. You can still change each file after."
+        )
+        self.apply_all_button.setEnabled(False)
+        self.apply_all_button.clicked.connect(self.apply_details_to_all)
+        apply_row = QHBoxLayout()
+        apply_row.addStretch(1)
+        apply_row.addWidget(self.apply_all_button)
+        details_layout.addLayout(apply_row)
         details_layout.addStretch(1)
 
         layout = QHBoxLayout(self)
@@ -344,6 +355,21 @@ class ImportTab(QWidget):
         self.form.set_experiment(ExperimentMetadata())
         self.form.setEnabled(False)
 
+    def apply_details_to_all(self) -> None:
+        """Give every other importable file in the list the details shown in the form."""
+        if self._form_path is None or self.importing:
+            return
+        self._save_form()
+        details = self.experiments[self._form_path]
+        others = [p.path for p in self._importable() if p.path != self._form_path]
+        for path in others:
+            self.experiments[path] = details
+        self.show_status(
+            f"Copied these details to {len(others)} other file(s). Select a file to check or "
+            "change its details.",
+            True,
+        )
+
     def _save_form(self) -> None:
         """Remember what the user typed for the file shown in the form."""
         if self._form_path is not None:
@@ -400,6 +426,8 @@ class ImportTab(QWidget):
         busy = self.importing
         self.add_button.setEnabled(not busy)
         self.remove_button.setEnabled(self.queue_list.currentItem() is not None and not busy)
+        others = [p for p in self._importable() if p.path != self._form_path]
+        self.apply_all_button.setEnabled(self._form_path is not None and bool(others) and not busy)
         self.queue_list.setEnabled(not busy)
         self.cancel_button.setEnabled(busy)
         ready = bool(self._importable()) and not self._still_checking()

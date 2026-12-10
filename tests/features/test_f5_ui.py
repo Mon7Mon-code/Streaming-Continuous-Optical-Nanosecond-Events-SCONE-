@@ -652,6 +652,24 @@ def test_dropping_a_folder_adds_the_cine_files_inside(window, qtbot, make_cine_f
     assert list(tab.previews) == [cine]
 
 
+def test_details_can_be_copied_to_all_files(window, qtbot, make_cine_file, complete_experiment):
+    tab = window.import_tab
+    files = [make_cine_file(f"{n}.cine") for n in "abc"] + [make_cine_file("notes.txt")]
+    tab.add_files(files)
+    _wait_until_ready(qtbot, tab, 4)
+    tab.queue_list.setCurrentRow(0)
+    tab.form.set_experiment(complete_experiment)
+    tab.form.changed.emit()
+    assert tab.apply_all_button.isEnabled()
+    tab.apply_details_to_all()
+    assert "2 other file" in window.status_label.text()
+    for path in files[1:3]:
+        assert tab.experiments[path] == complete_experiment
+    assert files[3] not in tab.experiments, "files that cannot be imported are left alone"
+    tab.queue_list.setCurrentRow(2)
+    assert tab.form.get_experiment() == complete_experiment
+
+
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):
     window.import_tab.add_files([make_cine_file()])
     assert window.workers.active_count >= 1, "work must run through window.workers"
