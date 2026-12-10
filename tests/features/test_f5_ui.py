@@ -10,6 +10,7 @@ import threading
 
 import pytest
 from PySide6.QtCore import QDate, QLocale, QPoint, Qt
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 
 from scone.app import build_fake_backend
 from scone.config import AppConfig
@@ -21,7 +22,9 @@ from scone.ui.library_tab import (
     COMPLETE_TEXT,
     INCOMPLETE_COLOUR,
     INCOMPLETE_TEXT,
+    MISSING_TEXT,
     STATUS_COLUMN,
+    format_size,
 )
 from scone.ui.main_window import MainWindow
 
@@ -322,6 +325,101 @@ def test_library_typing_searches_automatically(window, qtbot):
     _library_rows(qtbot, window, 1)
     tab.clear_filters()
     _library_rows(qtbot, window, 2)
+
+
+def _select_library_row(qtbot, window, status):
+    tab = window.library_tab
+    tab.apply_search(SearchQuery())
+    rows = _library_rows(qtbot, window, 2)
+    row = next(i for i, r in enumerate(rows) if r.status == status)
+    tab.table.selectRow(row)
+    tab.open_selected()
+    return tab, rows[row]
+
+
+def test_selecting_a_recording_shows_its_details(window, qtbot):
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
+    assert tab.shown_recording == recording
+    assert tab.details_dialog.detail_labels["recording_id"].text() == recording.recording_id
+    assert tab.details_dialog.detail_labels["camera.frame_rate"].text() == "180,000 fps"
+    assert recording.sha256 in tab.details_dialog.detail_labels["sha256"].text()
+    assert tab.details_dialog.isVisible()
+    assert tab.details_dialog.copy_path_button.isEnabled()
+
+
+def test_details_open_in_a_window_on_double_click(window, qtbot):
+    tab = window.library_tab
+    tab.apply_search(SearchQuery())
+    rows = _library_rows(qtbot, window, 2)
+    assert not tab.details_button.isEnabled(), "nothing selected yet"
+    tab.table.selectRow(1)
+    assert tab.details_button.isEnabled()
+    tab.table.cellDoubleClicked.emit(1, 0)
+    assert tab.details_dialog is not None and tab.details_dialog.isVisible()
+    assert tab.shown_recording == rows[1]
+    assert rows[1].recording_id in tab.details_dialog.windowTitle()
+
+
+def test_details_flag_missing_experiment_details(window, qtbot):
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.DETAILS_INCOMPLETE)
+    missing = [
+        spec.name
+        for spec in EXPERIMENT_FIELDS
+        if spec.required and getattr(recording.experiment, spec.name) in (None, "")
+    ]
+    assert missing
+    for name in missing:
+        assert tab.details_dialog.detail_labels[f"experiment.{name}"].text() == MISSING_TEXT
+    assert "missing" in tab.details_dialog.title.text()
+
+
+def test_copy_path_puts_the_stored_file_path_on_the_clipboard(window, qtbot):
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
+    tab.copy_path()
+    expected = str(tab.record_service.absolute_path(recording))
+    assert QGuiApplication.clipboard().text() == expected
+    assert "Copied" in window.status_label.text()
+
+
+def test_open_folder_explains_a_missing_folder(window, qtbot, monkeypatch):
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url) or True)
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
+    tab.open_folder()  # the fake library folder does not exist on disk
+    assert opened == []
+    assert "cannot be found" in window.status_label.text()
+    folder = tab.record_service.absolute_path(recording).parent
+    folder.mkdir(parents=True)
+    tab.open_folder()
+    assert len(opened) == 1 and opened[0].toLocalFile() == str(folder).replace("\\", "/")
+
+
+def test_size_is_readable():
+    assert format_size(83_773_468) == "83.8 MB (83,773,468 bytes)"
+    assert format_size(512) == "512 bytes"
+
+
+def test_import_selected_imports_only_that_file(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    first, second = make_cine_file("a.cine"), make_cine_file("b.cine")
+    tab.add_files([first, second])
+    _wait_until_ready(qtbot, tab, 2)
+    tab.queue_list.setCurrentRow(1)
+    assert tab.import_selected_button.isEnabled()
+    tab.import_selected()
+    qtbot.waitUntil(lambda: tab.results_list.count() == 1, timeout=5000)
+    assert "b.cine" in tab.results_list.item(0).text()
+    assert list(tab.previews) == [first], "the other file is still waiting"
+
+
+def test_import_selected_is_disabled_for_a_bad_file(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    tab.add_files([make_cine_file("notes.txt")])
+    _wait_until_ready(qtbot, tab, 1)
+    assert not tab.import_selected_button.isEnabled()
+    tab.import_selected()
+    assert not tab.importing
+    assert "cannot be imported" in window.status_label.text()
 
 
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):

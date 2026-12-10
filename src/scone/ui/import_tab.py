@@ -135,6 +135,12 @@ class ImportTab(QWidget):
         self.import_button.setToolTip("Copy every file that passed its checks into the library.")
         self.import_button.setEnabled(False)
         self.import_button.clicked.connect(self.start_queue)
+        self.import_selected_button = QPushButton("Import selected")
+        self.import_selected_button.setToolTip(
+            "Copy only the file selected above into the library."
+        )
+        self.import_selected_button.setEnabled(False)
+        self.import_selected_button.clicked.connect(self.import_selected)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, PROGRESS_STEPS)
         self.progress_bar.setValue(0)
@@ -147,7 +153,10 @@ class ImportTab(QWidget):
         progress_row = QHBoxLayout()
         progress_row.addWidget(self.progress_bar, 1)
         progress_row.addWidget(self.cancel_button)
-        queue_layout.addWidget(self.import_button)
+        import_row = QHBoxLayout()
+        import_row.addWidget(self.import_selected_button)
+        import_row.addWidget(self.import_button)
+        queue_layout.addLayout(import_row)
         queue_layout.addLayout(progress_row)
         queue_layout.addWidget(self.progress_label)
 
@@ -265,13 +274,14 @@ class ImportTab(QWidget):
         self._save_form()
         if current is None:
             self._clear_details("Add files to start.")
-            return
-        path = Path(current.data(PATH_ROLE))
-        preview = self.previews.get(path)
-        if preview is None:
-            self._clear_details(f"Checking {path.name}…")
         else:
-            self.show_preview(preview)
+            path = Path(current.data(PATH_ROLE))
+            preview = self.previews.get(path)
+            if preview is None:
+                self._clear_details(f"Checking {path.name}…")
+            else:
+                self.show_preview(preview)
+        self._update_buttons()
 
     def _clear_details(self, message: str) -> None:
         self.check_label.setText(message)
@@ -340,12 +350,21 @@ class ImportTab(QWidget):
         self.cancel_button.setEnabled(busy)
         ready = bool(self._importable()) and not self._still_checking()
         self.import_button.setEnabled(ready and not busy)
+        selected = self._selected_preview()
+        self.import_selected_button.setEnabled(
+            selected is not None and selected.can_import and not busy
+        )
         if self._still_checking():
             self.import_button.setToolTip("Wait until every file has been checked.")
         else:
             self.import_button.setToolTip(
                 "Copy every file that passed its checks into the library."
             )
+
+    def _selected_preview(self) -> ImportPreview | None:
+        """The check result of the file selected in the queue (None while it is checked)."""
+        item = self.queue_list.currentItem()
+        return None if item is None else self.previews.get(Path(item.data(PATH_ROLE)))
 
     def _select(self, path: Path) -> None:
         item = self._items.get(path)
@@ -360,7 +379,6 @@ class ImportTab(QWidget):
         """
         if self.importing:
             return
-        self._save_form()
         checking = self._still_checking()
         if checking:
             self.show_status(f"Please wait: {checking[0].name} is still being checked.", None)
@@ -369,7 +387,26 @@ class ImportTab(QWidget):
         if not previews:
             self.show_status("There is nothing to import. Add .cine files first.", False)
             return
+        self._start_import(previews)
 
+    def import_selected(self) -> None:
+        """Import only the file selected in the queue."""
+        if self.importing:
+            return
+        preview = self._selected_preview()
+        if preview is None:
+            self.show_status("Select a file that has finished its checks first.", None)
+            return
+        if not preview.can_import:
+            self.show_status(
+                f"{preview.path.name} cannot be imported. {_first_error(preview)}", False
+            )
+            return
+        self._start_import([preview])
+
+    def _start_import(self, previews: list[ImportPreview]) -> None:
+        """Commit ``previews`` (with their details) in one background Worker."""
+        self._save_form()
         items: list[tuple[ImportPreview, ExperimentMetadata]] = []
         for preview in previews:
             details = self.experiments.get(preview.path)

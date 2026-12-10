@@ -8,12 +8,21 @@ The constructor signature is used by main_window.py and must not change.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QDesktopServices,
+    QGuiApplication,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -21,16 +30,18 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from scone.fields import SEARCHABLE_NUMERIC_FIELDS
+from scone.errors import SconeError
+from scone.fields import EXPERIMENT_FIELDS, SEARCHABLE_NUMERIC_FIELDS, FieldKind
 from scone.models import NumericRange, Recording, RecordingStatus, SearchQuery
 from scone.services import RecordService
-from scone.ui.experiment_form import OptionalDateEdit
+from scone.ui.experiment_form import CAMERA_ROWS, OptionalDateEdit, format_camera
 from scone.ui.workers import WorkerRunner
 
 StatusReporter = Callable[[str, bool | None], None]
@@ -116,10 +127,153 @@ def _display(value: object) -> str:
     return str(value)
 
 
+#: Rows of the "Recording" section of the detail panel: key -> label.
+RECORDING_ROWS: tuple[tuple[str, str], ...] = (
+    ("recording_id", "ID"),
+    ("status", "Status"),
+    ("original_filename", "Original file"),
+    ("imported", "Imported (local)"),
+    ("updated", "Details last edited"),
+    ("size", "Size"),
+    ("sha256", "SHA-256 checksum"),
+    ("location", "Stored at"),
+)
+
+#: Shown in the detail panel for a required experiment detail that is empty.
+MISSING_TEXT = "⚠ missing"
+
+
+def format_size(size: int) -> str:
+    """83773468 -> "83.8 MB (83,773,468 bytes)"."""
+    value = float(size)
+    for unit in ("bytes", "kB", "MB", "GB", "TB"):
+        if value < 1000 or unit == "TB":
+            break
+        value /= 1000
+    if unit == "bytes":
+        return f"{size:,} bytes"
+    return f"{value:.1f} {unit} ({size:,} bytes)"
+
+
+def format_experiment_value(kind: FieldKind, value: object, unit: str | None) -> str:
+    """One experiment detail as text, or "" when it is empty."""
+    if value is None or value == "" or value == ():
+        return ""
+    if kind == FieldKind.DATE:
+        return value.isoformat()
+    if kind == FieldKind.NUMBER:
+        return f"{value:g} {unit}" if unit else f"{value:g}"
+    if kind == FieldKind.TAGS:
+        return ", ".join(value)
+    return str(value)
+
+
+def _local(when) -> str:
+    return when.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _parse_bound(text: str) -> float | None:
     """Empty -> None; "1,5" or "1.5" -> 1.5. Raises ValueError for anything else."""
     text = text.strip()
     return float(text.replace(",", ".")) if text else None
+
+
+class RecordingDetailsDialog(QDialog):
+    """A separate window with everything known about one recording.
+
+    It is not modal: the user can keep searching while it is open, and opening another
+    recording reuses the same window.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Recording details")
+        self.resize(560, 720)
+        self.title = QLabel("")
+        self.title.setWordWrap(True)
+        self.title.setStyleSheet("font-weight: bold;")
+        #: One read-only label per row, e.g. "recording_id", "camera.frame_rate",
+        #: "experiment.operator".
+        self.detail_labels: dict[str, QLabel] = {}
+
+        def section(title: str, rows: list[tuple[str, str]]) -> QGroupBox:
+            box = QGroupBox(title)
+            form = QFormLayout(box)
+            for key, label_text in rows:
+                label = QLabel("")
+                label.setWordWrap(True)
+                label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                self.detail_labels[key] = label
+                form.addRow(f"{label_text}:", label)
+            return box
+
+        experiment_rows = [(f"experiment.{s.name}", s.label) for s in EXPERIMENT_FIELDS]
+        camera_rows = [(f"camera.{key}", label) for key, label in CAMERA_ROWS]
+
+        self.copy_path_button = QPushButton("Copy path")
+        self.copy_path_button.setToolTip("Copy where the stored .cine file is, to paste elsewhere.")
+        self.open_folder_button = QPushButton("Open containing folder")
+        self.open_folder_button.setToolTip("Show the stored .cine file and its .json in Explorer.")
+        close_button = QPushButton("Close")
+        close_button.clicked.connect(self.close)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.copy_path_button)
+        buttons.addWidget(self.open_folder_button)
+        buttons.addStretch(1)
+        buttons.addWidget(close_button)
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.addWidget(self.title)
+        content_layout.addWidget(section("Experiment details", experiment_rows))
+        content_layout.addWidget(section("Recording", list(RECORDING_ROWS)))
+        content_layout.addWidget(section("Camera settings", camera_rows))
+        content_layout.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(content)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(scroll, 1)
+        layout.addLayout(buttons)
+
+    def fill(self, recording: Recording, stored_path: Path | None) -> None:
+        """Show ``recording``. ``stored_path`` is where its .cine is (None if unknown)."""
+        self.setWindowTitle(f"Recording {recording.recording_id}")
+        incomplete = recording.status == RecordingStatus.DETAILS_INCOMPLETE
+        if incomplete:
+            self.title.setText(f"{recording.recording_id}: some experiment details are missing.")
+            self.title.setStyleSheet("font-weight: bold; color: #8a6100;")
+        else:
+            self.title.setText(recording.recording_id)
+            self.title.setStyleSheet("font-weight: bold;")
+
+        texts: dict[str, str] = {}
+        for spec in EXPERIMENT_FIELDS:
+            value = getattr(recording.experiment, spec.name)
+            text = format_experiment_value(spec.kind, value, spec.unit)
+            texts[f"experiment.{spec.name}"] = text or (MISSING_TEXT if spec.required else "")
+        texts.update(
+            {
+                "recording_id": recording.recording_id,
+                "status": INCOMPLETE_TEXT if incomplete else COMPLETE_TEXT,
+                "original_filename": recording.original_filename,
+                "imported": _local(recording.imported_at_utc),
+                "updated": _local(recording.updated_at_utc),
+                "size": format_size(recording.file_size_bytes),
+                "sha256": recording.sha256,
+                "location": str(stored_path) if stored_path is not None else recording.library_path,
+            }
+        )
+        for key, text in format_camera(recording.camera).items():
+            texts[f"camera.{key}"] = text
+
+        for key, label in self.detail_labels.items():
+            text = texts.get(key, "")
+            label.setText(text)
+            label.setStyleSheet("color: #8a6100;" if text == MISSING_TEXT else "")
+        self.copy_path_button.setEnabled(stored_path is not None)
+        self.open_folder_button.setEnabled(stored_path is not None)
 
 
 class LibraryTab(QWidget):
@@ -231,11 +385,32 @@ class LibraryTab(QWidget):
         top.addWidget(self.search_box, 1)
         top.addWidget(self.clear_button)
 
+        # Double-click (or Enter) on a row opens its details in a separate window.
+        self.table.cellDoubleClicked.connect(lambda _row, _column: self.open_selected())
+        self.table.itemSelectionChanged.connect(self._update_buttons)
+        self.details_button = QPushButton("Show details…")
+        self.details_button.setToolTip("Open everything about the selected recording.")
+        self.details_button.clicked.connect(self.open_selected)
+        open_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Return), self.table)
+        open_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        open_shortcut.activated.connect(self.open_selected)
+
+        #: The pop-up details window (made the first time it is needed, then reused).
+        self.details_dialog: RecordingDetailsDialog | None = None
+        #: The recording shown in the details window.
+        self.shown_recording: Recording | None = None
+
+        above_table = QHBoxLayout()
+        above_table.addWidget(self.count_label, 1)
+        above_table.addWidget(QLabel("Double-click a recording to see all its details."))
+        above_table.addWidget(self.details_button)
+
         layout = QVBoxLayout(self)
         layout.addLayout(top)
         layout.addWidget(filters)
-        layout.addWidget(self.count_label)
+        layout.addLayout(above_table)
         layout.addWidget(self.table, 1)
+        self._update_buttons()
 
     # ----------------------------------------------------------------------------------
     # Building widgets
@@ -421,12 +596,71 @@ class LibraryTab(QWidget):
                 return
 
     # ----------------------------------------------------------------------------------
-    # Next pieces
+    # Details window
     # ----------------------------------------------------------------------------------
 
+    def _update_buttons(self) -> None:
+        self.details_button.setEnabled(self.selected_recording() is not None)
+
+    def open_selected(self) -> None:
+        """Open the details window for the selected recording."""
+        recording = self.selected_recording()
+        if recording is None:
+            self.show_status("Select a recording first.", None)
+            return
+        self.show_details(recording)
+
+    def _stored_path(self, recording: Recording) -> Path | None:
+        """Absolute path of the stored .cine (a quick path calculation, no disk access)."""
+        try:
+            return self.record_service.absolute_path(recording)
+        except SconeError as error:
+            self.show_status(error.user_message, False)
+        except Exception as error:  # never crash the window over a path
+            self.show_status(f"The file location could not be worked out ({error}).", False)
+        return None
+
     def show_details(self, recording: Recording) -> None:
-        """Fill the detail panel for one recording."""
-        raise NotImplementedError("F5: coming in a later piece")
+        """Fill the details window for one recording and bring it to the front."""
+        self.shown_recording = recording
+        if self.details_dialog is None:
+            self.details_dialog = RecordingDetailsDialog(self)
+            self.details_dialog.copy_path_button.clicked.connect(self.copy_path)
+            self.details_dialog.open_folder_button.clicked.connect(self.open_folder)
+        self.details_dialog.fill(recording, self._stored_path(recording))
+        self.details_dialog.show()
+        self.details_dialog.raise_()
+        self.details_dialog.activateWindow()
+
+    def copy_path(self) -> None:
+        """Copy the selected recording's stored file path to the clipboard."""
+        recording = self.shown_recording
+        path = self._stored_path(recording) if recording is not None else None
+        if path is None:
+            return
+        QGuiApplication.clipboard().setText(str(path))
+        self.show_status(f"Copied the path of {recording.recording_id}: {path}", True)
+
+    def open_folder(self) -> None:
+        """Open the folder holding the selected recording in Explorer / Finder."""
+        recording = self.shown_recording
+        path = self._stored_path(recording) if recording is not None else None
+        if path is None:
+            return
+        folder = path.parent
+        if not folder.is_dir():
+            self.show_status(
+                f"The folder {folder} cannot be found. Is the library drive connected?", False
+            )
+            return
+        if QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            self.show_status(f"Opened {folder}", True)
+        else:
+            self.show_status(f"The folder {folder} could not be opened.", False)
+
+    # ----------------------------------------------------------------------------------
+    # Next pieces
+    # ----------------------------------------------------------------------------------
 
     def edit_details(self, recording: Recording) -> None:
         """Open an ExperimentForm pre-filled with the recording's details; save with
