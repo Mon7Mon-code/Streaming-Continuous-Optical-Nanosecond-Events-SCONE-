@@ -18,7 +18,7 @@ from scone.config import AppConfig
 from scone.fields import EXPERIMENT_FIELDS, FieldKind
 from scone.models import IssueSeverity, RecordingStatus, SearchQuery
 from scone.ui import library_tab
-from scone.ui.experiment_form import INVALID_STYLE, ExperimentForm
+from scone.ui.experiment_form import INVALID_STYLE, PRIMARY_BUTTON_STYLE, ExperimentForm
 from scone.ui.import_tab import recent_values as ui_recent
 from scone.ui.library_tab import (
     COLUMNS,
@@ -740,6 +740,22 @@ def test_operator_and_sample_are_remembered_for_next_time(
     assert details.pressure_kpa is None, "numbers change per scan, so they are not remembered"
     assert ui_recent("operator") == [complete_experiment.operator]
     window.workers.wait_for_done(5000)
+
+
+def test_status_messages_start_with_an_icon(window, qtbot, make_cine_file):
+    window.import_tab.add_files([make_cine_file("notes.txt")])
+    qtbot.waitUntil(lambda: "not supported" in window.status_label.text(), timeout=5000)
+    assert window.status_label.text().startswith("✗")
+
+
+def test_main_actions_are_highlighted(window):
+    assert window.import_tab.import_button.styleSheet() == PRIMARY_BUTTON_STYLE
+
+
+def test_empty_lists_show_a_hint(window):
+    assert "Drag .cine files" in window.import_tab.queue_list.hint
+    assert window.import_tab.queue_list.count() == 0
+    assert "Clear filters" in window.library_tab.table.hint
 
 
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):

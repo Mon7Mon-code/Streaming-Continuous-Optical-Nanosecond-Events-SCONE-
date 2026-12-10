@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
+from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog,
     QGroupBox,
@@ -37,7 +37,7 @@ from scone.models import (
     ValidationResult,
 )
 from scone.services import ImportOutcome, ImportPreview, ImportService
-from scone.ui.experiment_form import ExperimentForm
+from scone.ui.experiment_form import ExperimentForm, make_primary, with_status_icons
 from scone.ui.workers import Worker, WorkerRunner
 
 #: ``show_status(message, ok)`` -- see MainWindow.show_status.
@@ -123,6 +123,26 @@ def remember_details(experiment: ExperimentMetadata) -> None:
     settings.sync()
 
 
+class HintListWidget(QListWidget):
+    """A list that shows a grey hint in its middle while it is empty."""
+
+    def __init__(self, hint: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.hint = hint
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        super().paintEvent(event)
+        if self.count() == 0:
+            painter = QPainter(self.viewport())
+            painter.setPen(QColor("#8a8f98"))
+            painter.drawText(
+                self.viewport().rect(),
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                self.hint,
+            )
+            painter.end()
+
+
 class ImportTab(QWidget):
     """Import workflow.
 
@@ -147,7 +167,7 @@ class ImportTab(QWidget):
         super().__init__(parent)
         self.import_service = import_service
         self.workers = workers
-        self.show_status = show_status
+        self.show_status = with_status_icons(show_status)
 
         #: Every queued file -> its check result (None while it is still being checked).
         self.previews: dict[Path, ImportPreview | None] = {}
@@ -168,15 +188,15 @@ class ImportTab(QWidget):
         self.add_button = QPushButton("Add files…")
         self.add_button.setToolTip("Choose one or more Phantom .cine recordings to import.")
         self.add_button.clicked.connect(self._choose_files)
-        self.queue_list = QListWidget()
+        self.queue_list = HintListWidget(
+            "Drag .cine files or a folder here,\nor click “Add files…” above."
+        )
         self.queue_list.currentItemChanged.connect(self._on_selection_changed)
 
         queue_box = QGroupBox("Files to import")
         self.queue_box = queue_box
         # Files (or a folder of files) can be dragged from File Explorer onto this tab.
         self.setAcceptDrops(True)
-        self.drop_hint = QLabel("Tip: you can also drag .cine files or a folder here.")
-        self.drop_hint.setStyleSheet("color: gray;")
         queue_layout = QVBoxLayout(queue_box)
         self.remove_button = QPushButton("Remove from list")
         self.remove_button.setToolTip(
@@ -192,11 +212,10 @@ class ImportTab(QWidget):
         add_row.addWidget(self.add_button, 1)
         add_row.addWidget(self.remove_button)
         queue_layout.addLayout(add_row)
-        queue_layout.addWidget(self.drop_hint)
         queue_layout.addWidget(self.queue_list)
 
         # Importing: button, progress and Cancel.
-        self.import_button = QPushButton("Import all")
+        self.import_button = make_primary(QPushButton("Import all"))
         self.import_button.setToolTip("Copy every file that passed its checks into the library.")
         self.import_button.setEnabled(False)
         self.import_button.clicked.connect(self.start_queue)

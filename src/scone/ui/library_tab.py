@@ -19,6 +19,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QGuiApplication,
     QKeySequence,
+    QPainter,
     QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -54,9 +55,12 @@ from scone.models import (
 from scone.services import RecordService
 from scone.ui.experiment_form import (
     CAMERA_ROWS,
+    STATUS_ICONS,
     ExperimentForm,
     OptionalDateEdit,
     format_camera,
+    make_primary,
+    with_status_icons,
 )
 from scone.ui.workers import Worker, WorkerRunner
 
@@ -275,6 +279,26 @@ def confirm_discard(parent: QWidget) -> bool:
     return answer == QMessageBox.StandardButton.Discard
 
 
+class HintTableWidget(QTableWidget):
+    """A table that shows a grey hint in its middle while it has no rows."""
+
+    def __init__(self, rows: int, columns: int, hint: str, parent: QWidget | None = None) -> None:
+        super().__init__(rows, columns, parent)
+        self.hint = hint
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        super().paintEvent(event)
+        if self.rowCount() == 0:
+            painter = QPainter(self.viewport())
+            painter.setPen(QColor("#8a8f98"))
+            painter.drawText(
+                self.viewport().rect(),
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                self.hint,
+            )
+            painter.end()
+
+
 class RecordingDetailsDialog(QDialog):
     """A separate window with everything known about one recording.
 
@@ -320,11 +344,11 @@ class RecordingDetailsDialog(QDialog):
         close_button = QPushButton("Close")
         close_button.setToolTip("Close this window.")
         close_button.clicked.connect(self.close)
-        self.edit_button = QPushButton("Edit details")
+        self.edit_button = make_primary(QPushButton("Edit details"))
         self.edit_button.setToolTip(
             "Change or complete the experiment details. The video file itself is never changed."
         )
-        self.save_button = QPushButton("Save changes")
+        self.save_button = make_primary(QPushButton("Save changes"))
         self.save_button.setToolTip("Save the experiment details. The video file is never changed.")
         self.cancel_edit_button = QPushButton("Cancel editing")
         self.cancel_edit_button.setToolTip("Go back without saving your changes.")
@@ -430,6 +454,9 @@ class RecordingDetailsDialog(QDialog):
     def show_message(self, text: str, ok: bool | None) -> None:
         colour = {True: "#1b7a1b", False: "#b00020", None: ""}[ok]
         self.message_label.setStyleSheet(f"color: {colour};" if colour else "")
+        icon = STATUS_ICONS[ok]
+        if text and icon and not text.startswith(icon):
+            text = f"{icon} {text}"
         self.message_label.setText(text)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt method name
@@ -507,7 +534,7 @@ class LibraryTab(QWidget):
         super().__init__(parent)
         self.record_service = record_service
         self.workers = workers
-        self.show_status = show_status
+        self.show_status = with_status_icons(show_status)
 
         #: The recordings shown in the table, by ID.
         self.recordings: dict[str, Recording] = {}
@@ -573,7 +600,11 @@ class LibraryTab(QWidget):
         )
 
         # Results table.
-        self.table = QTableWidget(0, len(COLUMNS))
+        self.table = HintTableWidget(
+            0,
+            len(COLUMNS),
+            "No recordings to show.\nImport some on the Import tab, or press “Clear filters”.",
+        )
         self.table.setHorizontalHeaderLabels([heading for heading, _ in COLUMNS])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -901,7 +932,7 @@ class LibraryTab(QWidget):
         if path is None:
             return
         QGuiApplication.clipboard().setText(str(path))
-        self._tell(f"✓ Copied to the clipboard: {path}", True)
+        self._tell(f"Copied to the clipboard: {path}", True)
         if self.details_dialog is not None:
             self.details_dialog.flash_copied()
 

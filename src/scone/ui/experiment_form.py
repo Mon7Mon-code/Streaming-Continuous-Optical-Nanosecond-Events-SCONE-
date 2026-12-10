@@ -37,6 +37,44 @@ UNKNOWN = "unknown"
 MISSING_STYLE = "background-color: #fff4d6;"  # amber: required but empty
 INVALID_STYLE = "background-color: #fde2e4;"  # red: wrong value, blocks the import
 
+#: Accent colour for the main action on each screen (a calm blue that suits a lab tool).
+ACCENT = "#2f6db5"
+ACCENT_HOVER = "#255a96"
+
+#: Style for "primary" buttons: the one main action on a screen, e.g. "Import all".
+PRIMARY_BUTTON_STYLE = f"""
+QPushButton {{
+    background-color: {ACCENT}; color: white; border: 1px solid {ACCENT_HOVER};
+    border-radius: 4px; padding: 5px 14px; font-weight: bold;
+}}
+QPushButton:hover {{ background-color: {ACCENT_HOVER}; }}
+QPushButton:pressed {{ background-color: #1d4a7c; }}
+QPushButton:disabled {{ background-color: #c9d3de; color: #f4f6f8; border-color: #c9d3de; }}
+"""
+
+#: Icons put in front of status messages: success, failure (in progress gets none).
+STATUS_ICONS = {True: "✓", False: "✗", None: ""}
+
+
+def make_primary(button: QPushButton) -> QPushButton:
+    """Highlight ``button`` as the main action on its screen."""
+    button.setStyleSheet(PRIMARY_BUTTON_STYLE)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    return button
+
+
+def with_status_icons(show_status):
+    """Wrap a ``show_status(message, ok)`` so each message starts with ✓ or ✗."""
+
+    def show(message: str, ok: bool | None = None) -> None:
+        icon = STATUS_ICONS[ok]
+        if icon and not message.startswith(icon):
+            message = f"{icon} {message}"
+        show_status(message, ok)
+
+    return show
+
+
 #: The whole UI is in English, so dates and the calendar must not follow the Windows language.
 ENGLISH = QLocale(QLocale.Language.English, QLocale.Country.UnitedKingdom)
 
