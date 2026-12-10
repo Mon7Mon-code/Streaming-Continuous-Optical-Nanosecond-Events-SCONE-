@@ -1,6 +1,6 @@
 """F1 Import and validation: decide whether a file may be imported.
 
-Covers US-06, US-10, NFR-02. See docs/FEATURES.md, section F1.
+Owner: Moniejan. Covers US-06, US-10, NFR-02. See docs/FEATURES.md, section F1.
 
 Implements :class:`scone.interfaces.Validator`.
 """

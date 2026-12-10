@@ -1,6 +1,7 @@
 """F1 Import and validation: acceptance tests.
 
-Synthetic .cine files come from ``cine_builder.py``. Never commit a real lab recording.
+Owner: Moniejan. Synthetic .cine files come from ``cine_builder.py``.
+Never commit a real lab recording.
 """
 
 from __future__ import annotations

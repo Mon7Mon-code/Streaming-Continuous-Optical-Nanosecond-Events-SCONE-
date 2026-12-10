@@ -1,6 +1,6 @@
 """F1 Unique recording IDs (US-06).
 
-See docs/FEATURES.md, section F1.
+Owner: Moniejan. See docs/FEATURES.md, section F1.
 """
 
 from __future__ import annotations

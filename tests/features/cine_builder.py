@@ -1,5 +1,7 @@
 """Write small synthetic .cine files for tests. Never use or commit a real lab recording.
 
+Owner: Moniejan.
+
 Layout (little-endian, matches the verified lab files; see docs/FEATURES.md, F1):
 
     CINEFILEHEADER (44 B) | BITMAPINFOHEADER (40 B) | setup (filler) | image-offset table
