@@ -15,7 +15,8 @@ Covers US-07 (store without overwriting), US-09 (retrieve), NFR-01 (integrity), 
 |---|---|---|
 | `integrity.py` | `sha256_file` (fingerprint a file) and `copy_with_sha256` (copy + fingerprint in one pass) | Done |
 | `library.py` | `LibraryStore`: library paths, free-space check, path safety | Done |
-| `library.py` | `LibraryStore`: verified `store`, JSON sidecars | To do |
+| `library.py` | `LibraryStore`: verified `store` | Done |
+| `library.py` | `LibraryStore`: JSON sidecars | To do |
 | `export.py` | `Exporter`: verified copy + JSON to a chosen folder, search results as CSV | To do |
 
 ## Core ideas
@@ -51,11 +52,18 @@ source .cine (read-only)
    │  1. destination_for(): 2026/2026-12-01/<ID>__<name>.cine   (refuse if it exists)
    │  2. copy_with_sha256() ──► <name>.cine.part   (chunked, progress, cancel, fsync)
    │  3. compare fingerprint with the one F1 computed     ✗ → delete .part, IntegrityError
+   │     (last chance to Cancel before the copy becomes visible)
    │  4. rename .part → final name, never overwriting       ✗ → delete .part, StorageError
    │  5. sha256_file() the final copy and compare again     ✗ → keep for inspection, IntegrityError
+   │                                                       Cancel → delete copy
    ▼
 StoredFile(library_path, sha256, size_bytes)
 ```
+
+Any date folders that `store` created are removed again if it fails (only while empty, so
+nothing else can ever be deleted). A copy that fails its re-check in step 5 is the one thing
+deliberately left behind: its location is in the error message so someone can inspect the
+drive. It is never reported as stored.
 
 Before any of this, the import service calls `ensure_free_space(size)`, which refuses with
 e.g. *"The library drive is full: 13.0 GB needed (including a 1.0 GB safety margin), 3.1 GB
@@ -118,8 +126,9 @@ rewrites the sidecar; the video is never touched.
 `tests/features/test_f4_storage.py` uses only temporary folders and synthetic bytes (never
 real lab files). Skeleton acceptance tests are un-skipped as each part lands; extra tests
 cover cancelling part-way, empty and missing files, disk-full during a copy, time zones,
-Windows-illegal file names, unsafe library paths, free-space messages, and refusing
-to overwrite. Run `python -m pytest` and `ruff check .` before every commit.
+Windows-illegal file names, unsafe library paths, free-space messages, refusing
+to overwrite (including a file appearing mid-copy), leftover `.part` files, drives without
+hard links, a failed re-check, and cancelling during the re-check. Run `python -m pytest` and `ruff check .` before every commit.
 
 ---
 
@@ -253,6 +262,62 @@ users matches the library folder they configured.
   the drive root.
 - `_gb(n)`: format bytes as `"12.0 GB"` (one decimal place, 1024³ bytes per GB).
 
+## `library.py` (verified store)
+
+### `store(source, recording_id, imported_at_utc, expected_sha256, progress=None, cancel=None) -> StoredFile`
+Called by the import service after `ensure_free_space`. `expected_sha256` is the
+fingerprint F1 computed during validation; it is compared in lower case.
+
+Step by step:
+1. **Destination.** `destination_for(..., source.name, ...)` gives the library path;
+   `absolute_path` turns it into `final`; `part = final + ".part"`. If `final` already exists
+   → `StorageError` (nothing copied).
+2. **Folders.** `_missing_folders` records which date folders do not exist yet, then
+   `mkdir(parents=True)` creates them (`OSError` → `StorageError`).
+3. **Copy.** `copy_with_sha256(source, part, ...)` with progress `"Copying <name>"`. It
+   deletes its own partial file on failure. Its raw `OSError`s are converted here:
+   - `FileExistsError` (a `.part` left by an earlier crash) → `StorageError`. The leftover is
+     **not ours**, so it is left alone.
+   - `errno.ENOSPC` (disk filled up despite the earlier check, e.g. another program wrote
+     to it) → `InsufficientSpaceError`.
+   - any other `OSError` → `StorageError` ("…check the drive is connected…").
+   - `UnreadableFileError` and `OperationCancelledError` pass through unchanged.
+4. **Compare** the copy's fingerprint with `expected_sha256`; mismatch → `IntegrityError`.
+   Then one last `check_cancelled`, so Cancel still works between copy and rename.
+5. **Rename** with `_rename_no_overwrite(part, final)`. A `finally` block always deletes
+   `part` (a no-op after a successful rename), so no `.part` file survives steps 4–5.
+6. **Re-check** with `_verify_final_copy`: `sha256_file(final)` (progress
+   `"Checking <ID>__<name>"`, honours Cancel) and compare again:
+   - Cancel → the final copy is deleted. It is not in the catalogue yet, so keeping it would
+     leave an orphan file nobody knows about.
+   - Mismatch → `IntegrityError`; the copy is **kept** for inspection and its path is in
+     the message.
+   - Unreadable → `IntegrityError` (same wording as a mismatch, copy kept).
+7. Any failure in steps 3–6 → `_remove_empty_folders(created)` then re-raise.
+8. Returns `StoredFile(library_path, sha256, size_bytes)`.
+
+Progress: the bar fills once for the copy (`Copying…`) and once more for the re-check
+(`Checking…`), each counting bytes 0 → file size.
+
+### `_rename_no_overwrite(part, final)`
+Moves `part` to `final` and refuses (`StorageError`) if `final` already exists.
+
+| System | Method | Why |
+|---|---|---|
+| Windows | `os.rename` | Already refuses to replace an existing file, atomically |
+| macOS / Linux | `os.link(part, final)`, then the caller removes `part` | `os.rename` would silently replace an existing file; `os.link` refuses atomically |
+| macOS / Linux, drive without hard links (some network shares) | check `final` does not exist, then `os.rename` | Small race window, acceptable because recording IDs are unique |
+
+Any other `OSError` → `StorageError` ("…could not be moved into place…").
+
+### Helpers
+- `_copy_error(source, error)`: maps an `OSError` from writing the copy to
+  `InsufficientSpaceError` (`ENOSPC`) or `StorageError`.
+- `_missing_folders(folder)`: folders from `folder` upwards that do not exist yet, deepest
+  first.
+- `_remove_empty_folders(folders)`: `rmdir` each, deepest first, stopping at the first that
+  is not empty. `rmdir` refuses non-empty folders, so this can never delete files.
+
 ## Design decisions log
 | Decision | Choice | Reason |
 |---|---|---|
@@ -266,3 +331,9 @@ users matches the library folder they configured.
 | Free-space margin | 1 GB | Never fill the drive completely |
 | Path storage | Relative, `/`-separated | Library folder can be moved or shared |
 | Path safety | Text checks + resolved containment | Damaged data cannot escape the library |
+| No-overwrite rename | `os.rename` on Windows; `os.link` elsewhere, fallback check + rename | Atomic refusal where the system allows it |
+| Leftover `.part` from a crash | Refuse, leave it alone | Not ours to delete; the user just retries |
+| Re-check fails | Keep the copy, report its path | Evidence of a faulty drive; never reported as stored |
+| Cancel during re-check | Delete the copy | Not catalogued yet, so it would be an orphan |
+| Failed store | Remove date folders it created (if empty) | Library stays tidy |
+| Store progress | Two passes: `Copying…` then `Checking…` | Honest about the verification pass |

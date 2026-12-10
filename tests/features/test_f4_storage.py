@@ -5,8 +5,10 @@ Owner: Josh Leong. Remove the skip mark from each test as you make it pass.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -154,7 +156,6 @@ def test_destination_uses_utc_date_folders_and_id(tmp_path):
     assert store.destination_for(RID, "30359.cine", WHEN) == f"2026/2026-12-01/{RID}__30359.cine"
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_store_copies_verifies_and_keeps_source(tmp_path, source):
     store = LibraryStore(tmp_path / "lib")
     before = (source.read_bytes(), source.stat().st_mtime_ns)
@@ -167,7 +168,6 @@ def test_store_copies_verifies_and_keeps_source(tmp_path, source):
     assert not list((tmp_path / "lib").rglob(f"*{PART_SUFFIX}"))
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_store_never_overwrites(tmp_path, source):
     store = LibraryStore(tmp_path / "lib")
     store.store(source, RID, WHEN, digest(source))
@@ -175,7 +175,6 @@ def test_store_never_overwrites(tmp_path, source):
         store.store(source, RID, WHEN, digest(source))
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_checksum_mismatch_discards_copy(tmp_path, source):
     store = LibraryStore(tmp_path / "lib")
     with pytest.raises(IntegrityError):
@@ -183,7 +182,6 @@ def test_checksum_mismatch_discards_copy(tmp_path, source):
     assert not [p for p in (tmp_path / "lib").rglob("*") if p.is_file()]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_cancelled_copy_leaves_nothing(tmp_path, source):
     store = LibraryStore(tmp_path / "lib")
     cancel = CancelToken()
@@ -191,6 +189,120 @@ def test_cancelled_copy_leaves_nothing(tmp_path, source):
     with pytest.raises(OperationCancelledError):
         store.store(source, RID, WHEN, digest(source), cancel=cancel)
     assert not [p for p in (tmp_path / "lib").rglob("*") if p.is_file()]
+
+
+# --- Extra F4 store tests ------------------------------------------------------------------
+
+
+def library_files(tmp_path):
+    lib = tmp_path / "lib"
+    return sorted(p.relative_to(lib).as_posix() for p in lib.rglob("*")) if lib.exists() else []
+
+
+def test_store_reports_copy_then_check_progress(tmp_path, source):
+    calls = []
+    LibraryStore(tmp_path / "lib").store(
+        source, RID, WHEN, digest(source), progress=lambda *a: calls.append(a)
+    )
+    messages = [message for _, _, message in calls]
+    assert messages[0] == "Copying 30359.cine"
+    assert messages[-1] == "Checking " + f"{RID}__30359.cine"
+    assert calls[-1][0] == calls[-1][1] == source.stat().st_size
+
+
+def test_store_accepts_upper_case_checksum(tmp_path, source):
+    stored = LibraryStore(tmp_path / "lib").store(source, RID, WHEN, digest(source).upper())
+    assert stored.sha256 == digest(source)
+
+
+def test_store_failure_removes_folders_it_created(tmp_path, source):
+    with pytest.raises(IntegrityError):
+        LibraryStore(tmp_path / "lib").store(source, RID, WHEN, "0" * 64)
+    assert library_files(tmp_path) == []  # not even empty date folders are left
+
+
+def test_store_cancel_part_way_leaves_nothing(tmp_path, source):
+    cancel, progress, _ = cancel_after_first_chunk()
+    with pytest.raises(OperationCancelledError):
+        LibraryStore(tmp_path / "lib").store(
+            source, RID, WHEN, digest(source), progress=progress, cancel=cancel
+        )
+    assert library_files(tmp_path) == []
+
+
+def test_store_missing_source_gives_plain_message_and_leaves_nothing(tmp_path):
+    with pytest.raises(UnreadableFileError):
+        LibraryStore(tmp_path / "lib").store(tmp_path / "gone.cine", RID, WHEN, "0" * 64)
+    assert library_files(tmp_path) == []
+
+
+def test_store_leaves_someone_elses_part_file_alone(tmp_path, source):
+    store = LibraryStore(tmp_path / "lib")
+    final = store.absolute_path(store.destination_for(RID, source.name, WHEN))
+    leftover = final.with_name(final.name + PART_SUFFIX)
+    leftover.parent.mkdir(parents=True)
+    leftover.write_bytes(b"left from a crash")
+    with pytest.raises(StorageError):
+        store.store(source, RID, WHEN, digest(source))
+    assert leftover.read_bytes() == b"left from a crash"
+    assert not final.exists()
+
+
+def test_store_disk_full_while_copying_is_reported_as_no_space(tmp_path, source, monkeypatch):
+    def disk_full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("scone.storage.library.copy_with_sha256", disk_full)
+    with pytest.raises(InsufficientSpaceError) as info:
+        LibraryStore(tmp_path / "lib").store(source, RID, WHEN, digest(source))
+    assert "space" in info.value.user_message
+    assert library_files(tmp_path) == []
+
+
+def test_store_works_when_drive_has_no_hard_links(tmp_path, source, monkeypatch):
+    def no_links(*args):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_links)
+    store = LibraryStore(tmp_path / "lib")
+    stored = store.store(source, RID, WHEN, digest(source))
+    assert store.absolute_path(stored.library_path).read_bytes() == source.read_bytes()
+    assert not list((tmp_path / "lib").rglob(f"*{PART_SUFFIX}"))
+
+
+def test_store_refuses_if_destination_appears_during_copy(tmp_path, source):
+    """Another program creates the same file name while we are copying."""
+    store = LibraryStore(tmp_path / "lib")
+    final = store.absolute_path(store.destination_for(RID, source.name, WHEN))
+
+    def sneak_in(done, total, message):
+        if not final.exists():
+            final.write_bytes(b"someone else's file")
+
+    with pytest.raises(StorageError):
+        store.store(source, RID, WHEN, digest(source), progress=sneak_in)
+    assert final.read_bytes() == b"someone else's file"  # never overwritten
+    assert not list((tmp_path / "lib").rglob(f"*{PART_SUFFIX}"))
+
+
+def test_store_recheck_mismatch_keeps_copy_for_inspection(tmp_path, source, monkeypatch):
+    monkeypatch.setattr("scone.storage.library.sha256_file", lambda *a, **k: "f" * 64)
+    store = LibraryStore(tmp_path / "lib")
+    with pytest.raises(IntegrityError) as info:
+        store.store(source, RID, WHEN, digest(source))
+    final = store.absolute_path(store.destination_for(RID, source.name, WHEN))
+    assert final.exists()  # kept for inspection
+    assert str(final) in info.value.user_message  # and the user is told where
+
+
+def test_store_cancel_during_recheck_removes_copy(tmp_path, source, monkeypatch):
+    def cancelled(*args, **kwargs):
+        raise OperationCancelledError()
+
+    monkeypatch.setattr("scone.storage.library.sha256_file", cancelled)
+    with pytest.raises(OperationCancelledError):
+        LibraryStore(tmp_path / "lib").store(source, RID, WHEN, digest(source))
+    assert library_files(tmp_path) == []
 
 
 def test_not_enough_space_is_reported_before_copying(tmp_path):

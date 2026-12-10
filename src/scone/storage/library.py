@@ -24,15 +24,23 @@ library path back into a real location on disk, and it refuses anything outside 
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
-from scone.errors import InsufficientSpaceError, StorageError
+from scone.errors import (
+    InsufficientSpaceError,
+    IntegrityError,
+    OperationCancelledError,
+    StorageError,
+    UnreadableFileError,
+)
 from scone.models import FrameTiming, Recording, StoredFile
-from scone.progress import CancelToken, ProgressCallback
+from scone.progress import CancelToken, ProgressCallback, check_cancelled
+from scone.storage.integrity import copy_with_sha256, sha256_file
 
 #: Suffix of the temporary file written during a copy. It is renamed only after verification.
 PART_SUFFIX = ".part"
@@ -147,7 +155,109 @@ class LibraryStore:
         Errors:
             StorageError, IntegrityError, InsufficientSpaceError, OperationCancelledError.
         """
-        raise NotImplementedError("F4: owner TBD")
+        source = Path(source)
+        expected = expected_sha256.lower()  # hex digests are compared in lower case
+
+        # --- Step 1: where does it go? Refuse if something is already there. -------------
+        library_path = self.destination_for(recording_id, source.name, imported_at_utc)
+        final = self.absolute_path(library_path)
+        part = final.with_name(final.name + PART_SUFFIX)
+        if final.exists():
+            raise StorageError(
+                f"A recording named {final.name} is already in the library, so nothing was "
+                "copied and nothing was overwritten.",
+                detail=f"destination exists: {final}",
+            )
+
+        # Create the YYYY/YYYY-MM-DD folders on first use (the library is created lazily).
+        # Remember which folders WE created, so a failed store can remove them again.
+        created_dirs = _missing_folders(final.parent)
+        try:
+            final.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise StorageError(
+                "SCONE could not create a folder in the library. Check that the library drive "
+                "is connected and that you have permission to write to it.",
+                detail=f"mkdir {final.parent}: {error}",
+            ) from error
+
+        try:
+            # --- Step 2: copy to <name>.part, hashing as we go (flushed + fsynced). -------
+            # copy_with_sha256 deletes the .part itself if the copy fails or is cancelled.
+            try:
+                copied_sha, size = copy_with_sha256(
+                    source, part, progress=progress, cancel=cancel, message=f"Copying {source.name}"
+                )
+            except FileExistsError as error:
+                # A leftover .part from a crashed earlier attempt. It is not ours: leave it.
+                raise StorageError(
+                    f"An unfinished copy of {source.name} is already in the library folder, "
+                    "so SCONE did not overwrite it. Please try the import again.",
+                    detail=f"part file exists: {part}",
+                ) from error
+            except OSError as error:
+                raise _copy_error(source, error) from error
+
+            # From here on the .part file exists and belongs to us: any failure removes it.
+            try:
+                # --- Step 3: did we copy exactly what F1 fingerprinted? -------------------
+                if copied_sha != expected:
+                    raise IntegrityError(
+                        f"The copy of {source.name} did not match the original, so it was "
+                        "discarded and nothing was saved. The original may have changed while "
+                        "it was being copied. Please try again.",
+                        detail=f"expected {expected}, copied {copied_sha}",
+                    )
+                # Last chance to cancel before the copy becomes visible in the library.
+                check_cancelled(cancel)
+
+                # --- Step 4: rename .part -> final name, never overwriting. ---------------
+                _rename_no_overwrite(part, final)
+            finally:
+                part.unlink(missing_ok=True)  # no-op after a successful rename
+
+            # --- Step 5: re-read the final copy from disk and check it again. -------------
+            self._verify_final_copy(final, expected, source.name, progress, cancel)
+        except BaseException:
+            _remove_empty_folders(created_dirs)
+            raise
+
+        return StoredFile(library_path=library_path, sha256=copied_sha, size_bytes=size)
+
+    def _verify_final_copy(
+        self,
+        final: Path,
+        expected: str,
+        source_name: str,
+        progress: ProgressCallback | None,
+        cancel: CancelToken | None,
+    ) -> None:
+        """Step 5 of :meth:`store`: re-hash the stored copy and compare (decision Q17).
+
+        * Cancelled: the copy is removed. It is not in the catalogue yet, so keeping it would
+          leave an orphan file nobody knows about.
+        * Mismatch or unreadable: the copy is KEPT for inspection (something is wrong with the
+          drive) and IntegrityError is raised, so it is never reported as stored.
+        """
+        try:
+            final_sha = sha256_file(final, progress=progress, cancel=cancel)
+        except OperationCancelledError:
+            final.unlink(missing_ok=True)
+            raise
+        except UnreadableFileError as error:
+            raise IntegrityError(
+                f"The copy of {source_name} could not be read back from the library to check "
+                f"it, so the import was NOT completed. The copy is kept at {final} for "
+                "inspection. The library drive may be faulty.",
+                detail=error.detail,
+            ) from error
+        if final_sha != expected:
+            raise IntegrityError(
+                f"The copy of {source_name} changed after it was saved, so the import was NOT "
+                f"completed. The copy is kept at {final} for inspection. The library drive "
+                "may be faulty.",
+                detail=f"expected {expected}, re-hash {final_sha}",
+            )
 
     def write_sidecar(self, recording: Recording, frame_timing: FrameTiming | None = None) -> Path:
         """Write (or replace) ``<ID>.json`` next to the stored file.
@@ -226,3 +336,79 @@ def _nearest_existing_folder(path: Path) -> Path:
 def _gb(num_bytes: int) -> str:
     """Format a byte count for people, e.g. 12_884_901_888 -> "12.0 GB"."""
     return f"{num_bytes / _BYTES_PER_GB:.1f} GB"
+
+
+def _rename_no_overwrite(part: Path, final: Path) -> None:
+    """Move ``part`` to ``final``, refusing if ``final`` exists. Never overwrites.
+
+    * Windows: ``os.rename`` already refuses to replace an existing file, atomically.
+    * macOS/Linux: ``os.rename`` would silently REPLACE an existing file, so instead we
+      create a hard link (a second name for the same data). ``os.link`` refuses atomically if
+      the name exists. The .part name is then removed by the caller, leaving one name.
+      Some network drives do not support hard links; there we fall back to checking that
+      the name is free and renaming. That leaves a tiny window in which another program
+      could create the same name, but recording IDs are unique so in practice it cannot
+      happen.
+    """
+    exists_error = StorageError(
+        f"A recording named {final.name} appeared in the library while copying, so the copy "
+        "was discarded and nothing was overwritten.",
+        detail=f"destination exists: {final}",
+    )
+    try:
+        if os.name == "nt":
+            os.rename(part, final)
+            return
+        try:
+            os.link(part, final)
+        except FileExistsError:
+            raise
+        except OSError:
+            # Hard links not supported on this drive: check, then rename.
+            if final.exists():
+                raise exists_error from None
+            os.rename(part, final)
+    except FileExistsError as error:
+        raise exists_error from error
+    except OSError as error:
+        raise StorageError(
+            f"The copy of {part.name.removesuffix(PART_SUFFIX)} could not be moved into place "
+            "in the library, so nothing was saved.",
+            detail=f"rename {part} -> {final}: {error}",
+        ) from error
+
+
+def _copy_error(source: Path, error: OSError) -> StorageError:
+    """Turn a problem WRITING the library copy into a plain-language error."""
+    if error.errno == errno.ENOSPC:
+        return InsufficientSpaceError(
+            f"The library drive ran out of space while copying {source.name}, so nothing "
+            "was saved. Free up space, then try again.",
+            detail=str(error),
+        )
+    return StorageError(
+        f"{source.name} could not be copied into the library, so nothing was saved. "
+        "Check that the library drive is connected and that you have permission to write "
+        "to it.",
+        detail=str(error),
+    )
+
+
+def _missing_folders(folder: Path) -> list[Path]:
+    """Folders from ``folder`` upwards that do not exist yet, deepest first."""
+    missing = []
+    current = folder
+    while not current.exists() and current.parent != current:
+        missing.append(current)
+        current = current.parent
+    return missing
+
+
+def _remove_empty_folders(folders: list[Path]) -> None:
+    """Best effort: remove folders we created, deepest first, but only while they are empty
+    (``os.rmdir`` refuses non-empty folders, so this can never delete anyone's files)."""
+    for folder in folders:
+        try:
+            folder.rmdir()
+        except OSError:
+            return
