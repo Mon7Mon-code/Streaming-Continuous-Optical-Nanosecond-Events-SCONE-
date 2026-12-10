@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog,
     QGroupBox,
@@ -127,7 +127,20 @@ class ImportTab(QWidget):
 
         queue_box = QGroupBox("Files to import")
         queue_layout = QVBoxLayout(queue_box)
-        queue_layout.addWidget(self.add_button)
+        self.remove_button = QPushButton("Remove from list")
+        self.remove_button.setToolTip(
+            "Take the selected file off this list (shortcut: Delete). The file itself is not "
+            "touched."
+        )
+        self.remove_button.setEnabled(False)
+        self.remove_button.clicked.connect(self.remove_selected)
+        remove_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.queue_list)
+        remove_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        remove_shortcut.activated.connect(self.remove_selected)
+        add_row = QHBoxLayout()
+        add_row.addWidget(self.add_button, 1)
+        add_row.addWidget(self.remove_button)
+        queue_layout.addLayout(add_row)
         queue_layout.addWidget(self.queue_list)
 
         # Importing: button, progress and Cancel.
@@ -346,6 +359,7 @@ class ImportTab(QWidget):
     def _update_buttons(self) -> None:
         busy = self.importing
         self.add_button.setEnabled(not busy)
+        self.remove_button.setEnabled(self.queue_list.currentItem() is not None and not busy)
         self.queue_list.setEnabled(not busy)
         self.cancel_button.setEnabled(busy)
         ready = bool(self._importable()) and not self._still_checking()
@@ -498,8 +512,20 @@ class ImportTab(QWidget):
         self.progress_label.setText("Import failed.")
         self.show_status(f"The import failed. {message}", False)
 
+    def remove_selected(self) -> None:
+        """Take the selected file off the queue (the file on disk is not touched)."""
+        if self.importing:
+            return
+        item = self.queue_list.currentItem()
+        if item is None:
+            return
+        path = Path(item.data(PATH_ROLE))
+        self._remove_from_queue(path)
+        self.show_status(f"{path.name} was removed from the list.", None)
+        self._update_buttons()
+
     def _remove_from_queue(self, path: Path) -> None:
-        """Take an imported file off the queue (it now lives in the library)."""
+        """Take a file off the queue (after importing it, or when the user removes it)."""
         if self._form_path == path:
             self._form_path = None
         item = self._items.pop(path, None)

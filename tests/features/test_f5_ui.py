@@ -595,6 +595,32 @@ def test_export_list_as_csv(window, qtbot, tmp_path, monkeypatch):
     assert len(problems) == 1, "a refusal pops up a warning, not just the status bar"
 
 
+def test_a_file_can_be_removed_from_the_list(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    first, second = make_cine_file("a.cine"), make_cine_file("b.cine")
+    tab.add_files([first, second])
+    _wait_until_ready(qtbot, tab, 2)
+    tab.queue_list.setCurrentRow(0)
+    assert tab.remove_button.isEnabled()
+    tab.remove_selected()
+    assert list(tab.previews) == [second]
+    assert tab.queue_list.count() == 1
+    assert first.exists(), "the file on disk is never touched"
+    assert "removed" in window.status_label.text()
+    tab.add_files([first])  # and it can be added again
+    _wait_until_ready(qtbot, tab, 2)
+
+
+def test_removing_a_file_while_it_is_checked_is_safe(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    tab.add_files([make_cine_file()])
+    tab.queue_list.setCurrentRow(0)
+    tab.remove_selected()  # its check is probably still running
+    window.workers.wait_for_done(5000)
+    qtbot.wait(50)
+    assert tab.queue_list.count() == 0 and not tab.previews
+
+
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):
     window.import_tab.add_files([make_cine_file()])
     assert window.workers.active_count >= 1, "work must run through window.workers"
