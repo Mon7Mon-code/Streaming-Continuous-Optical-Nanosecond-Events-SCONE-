@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, Qt, QTimer, QUrl
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -56,7 +58,7 @@ from scone.ui.experiment_form import (
     OptionalDateEdit,
     format_camera,
 )
-from scone.ui.workers import WorkerRunner
+from scone.ui.workers import Worker, WorkerRunner
 
 StatusReporter = Callable[[str, bool | None], None]
 
@@ -197,6 +199,59 @@ def _parse_bound(text: str) -> float | None:
     return float(text.replace(",", ".")) if text else None
 
 
+def ask_export_folder(parent: QWidget) -> Path | None:
+    """Ask where to put an exported copy. None if the user cancels."""
+    folder = QFileDialog.getExistingDirectory(parent, "Choose a folder for the exported copy")
+    return Path(folder) if folder else None
+
+
+def ask_csv_path(parent: QWidget, suggested: Path) -> Path | None:
+    """Ask where to save the CSV. None if the user cancels."""
+    name, _filter = QFileDialog.getSaveFileName(
+        parent,
+        "Save the list as CSV",
+        str(suggested),
+        "CSV files (*.csv)",
+        options=QFileDialog.Option.DontConfirmOverwrite,  # SCONE never overwrites files
+    )
+    if not name:
+        return None
+    path = Path(name)
+    return path if path.suffix.lower() == ".csv" else path.with_suffix(".csv")
+
+
+def unused_name(folder: Path, stem: str, suffix: str) -> Path:
+    """``folder/stem.suffix``, or ``stem-2``, ``stem-3``... if that name is already taken."""
+    candidate = folder / f"{stem}{suffix}"
+    number = 2
+    while candidate.exists():
+        candidate = folder / f"{stem}-{number}{suffix}"
+        number += 1
+    return candidate
+
+
+def show_problem(parent: QWidget, title: str, text: str) -> QMessageBox:
+    """Pop up a warning the user cannot miss. It does not block the app (``open``, not
+    ``exec``), so background work keeps running."""
+    box = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Ok, parent)
+    box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    box.open()
+    return box
+
+
+def show_done(parent: QWidget, title: str, text: str, folder: Path) -> QMessageBox:
+    """Pop up a success message with a "Show in folder" button. Does not block the app."""
+    box = QMessageBox(
+        QMessageBox.Icon.Information, title, text, QMessageBox.StandardButton.Ok, parent
+    )
+    show_button = box.addButton("Show in folder", QMessageBox.ButtonRole.ActionRole)
+    show_button.setToolTip(f"Open {folder} in File Explorer.")
+    show_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
+    box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    box.open()
+    return box
+
+
 #: Text of the copy button (it briefly says "✓ Copied" after a click).
 COPY_BUTTON_TEXT = "Copy file location"
 
@@ -271,6 +326,16 @@ class RecordingDetailsDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addWidget(self.copy_path_button)
         buttons.addWidget(self.open_folder_button)
+        self.export_button = QPushButton("Export copy…")
+        self.export_button.setToolTip(
+            "Saves a copy of this recording's .cine file and its .json details in a folder you "
+            "choose, e.g. to share it. The library copy stays where it is."
+        )
+        self.cancel_export_button = QPushButton("Cancel export")
+        self.cancel_export_button.setToolTip("Stop the export.")
+        self.cancel_export_button.hide()
+        buttons.addWidget(self.export_button)
+        buttons.addWidget(self.cancel_export_button)
         buttons.addStretch(1)
         buttons.addWidget(self.edit_button)
         buttons.addWidget(self.save_button)
@@ -531,11 +596,20 @@ class LibraryTab(QWidget):
         self.details_dialog: RecordingDetailsDialog | None = None
         #: The recording shown in the details window.
         self.shown_recording: Recording | None = None
+        #: The running export of a recording, so it can be cancelled (None when idle).
+        self._export_worker: Worker | None = None
 
         above_table = QHBoxLayout()
         above_table.addWidget(self.count_label, 1)
         above_table.addWidget(QLabel("Double-click a recording to see all its details."))
         above_table.addWidget(self.details_button)
+        self.export_csv_button = QPushButton("Export list as CSV…")
+        self.export_csv_button.setToolTip(
+            "Saves the recordings shown in the table (with your current search and filters) "
+            "as a CSV file that opens in Excel, MATLAB or Python."
+        )
+        self.export_csv_button.clicked.connect(self.export_csv)
+        above_table.addWidget(self.export_csv_button)
 
         layout = QVBoxLayout(self)
         layout.addLayout(top)
@@ -759,6 +833,8 @@ class LibraryTab(QWidget):
             dialog = self.details_dialog = RecordingDetailsDialog(self)
             dialog.copy_path_button.clicked.connect(self.copy_path)
             dialog.open_folder_button.clicked.connect(self.open_folder)
+            dialog.export_button.clicked.connect(self.export_selected)
+            dialog.cancel_export_button.clicked.connect(self.cancel_export)
             dialog.edit_button.clicked.connect(
                 lambda: self.shown_recording and self.edit_details(self.shown_recording)
             )
@@ -824,7 +900,7 @@ class LibraryTab(QWidget):
             self._tell(f"The folder {folder} could not be opened.", False)
 
     # ----------------------------------------------------------------------------------
-    # Next pieces
+    # Editing and exporting
     # ----------------------------------------------------------------------------------
 
     def edit_details(self, recording: Recording) -> None:
@@ -912,4 +988,106 @@ class LibraryTab(QWidget):
 
     def export_selected(self) -> None:
         """Ask for a destination folder (the user stays in control) and export a new copy."""
-        raise NotImplementedError("F5: coming in a later piece")
+        if self._export_worker is not None:
+            self._tell("An export is already running. Please wait or cancel it.", None)
+            return
+        recording = self.shown_recording or self.selected_recording()
+        if recording is None:
+            self.show_status("Select a recording to export first.", None)
+            return
+        parent = self.details_dialog if self.details_dialog is not None else self
+        folder = ask_export_folder(parent)
+        if folder is None:
+            return  # the user changed their mind
+        recording_id = recording.recording_id
+        self._set_exporting(True)
+        self._tell(f"Exporting {recording_id} to {folder}…", None)
+        self._export_worker = self.workers.start(
+            lambda progress, cancel: self.record_service.export(
+                recording_id, folder, progress, cancel
+            ),
+            on_finished=lambda cine_copy: self._on_exported(recording_id, cine_copy),
+            on_failed=lambda message: self._on_export_ended(
+                f"{recording_id} was not exported. {message} If you exported it to this folder "
+                "before, choose another folder: SCONE never overwrites files.",
+                False,
+            ),
+            on_progress=self._on_export_progress,
+            on_cancelled=lambda: self._on_export_ended(
+                f"Export of {recording_id} cancelled.", False
+            ),
+        )
+
+    def cancel_export(self) -> None:
+        """Stop the running export."""
+        if self._export_worker is not None:
+            self._export_worker.cancel()
+            self._tell("Cancelling the export…", None)
+
+    def _set_exporting(self, exporting: bool) -> None:
+        dialog = self.details_dialog
+        if dialog is not None:
+            dialog.export_button.setVisible(not exporting)
+            dialog.cancel_export_button.setVisible(exporting)
+        if not exporting:
+            self._export_worker = None
+
+    def _on_export_progress(self, done: int, total: int, message: str) -> None:
+        percent = f" ({done * 100 // total}%)" if total > 0 else ""
+        self._tell(f"{message}{percent}", None)
+
+    def _on_exported(self, recording_id: str, cine_copy: Path) -> None:
+        cine_copy = Path(cine_copy)
+        json_copy = cine_copy.with_name(f"{recording_id}.json")
+        self._on_export_ended(
+            f"Exported {recording_id}: {cine_copy} and its details file {json_copy.name}.", True
+        )
+        parent = self.details_dialog if self.details_dialog is not None else self
+        show_done(
+            parent,
+            "Export finished",
+            f"✓ {recording_id} was exported to:\n{cine_copy.parent}\n\n"
+            f"Files: {cine_copy.name} and {json_copy.name}",
+            cine_copy.parent,
+        )
+
+    def _on_export_ended(self, message: str, ok: bool) -> None:
+        self._set_exporting(False)
+        self._tell(message, ok)
+        if not ok:
+            parent = self.details_dialog if self.details_dialog is not None else self
+            show_problem(parent, "Export not finished", message)
+
+    def export_csv(self) -> None:
+        """Save the recordings matching the current search as a CSV file."""
+        # Suggest a name that is not taken yet, so saving twice on one day just works.
+        suggested = unused_name(Path.home(), f"scone-recordings-{datetime.now():%Y-%m-%d}", ".csv")
+        path = ask_csv_path(self, suggested)
+        if path is None:
+            return
+        query = self.current_query
+        self.export_csv_button.setEnabled(False)
+        self.show_status(f"Saving the list to {path}…", None)
+        self.workers.start(
+            lambda _progress, _cancel: self.record_service.export_search_csv(query, path),
+            on_finished=lambda saved: self._on_csv_saved(Path(saved)),
+            on_failed=lambda message: self._on_csv_done(
+                f"The list was not saved. {message}", False
+            ),
+        )
+
+    def _on_csv_saved(self, saved: Path) -> None:
+        count = len(self.recordings)
+        self._on_csv_done(f"Saved {count} recording(s) to {saved}.", True)
+        show_done(
+            self,
+            "List saved",
+            f"✓ {count} recording(s) saved to:\n{saved}",
+            saved.parent,
+        )
+
+    def _on_csv_done(self, message: str, ok: bool) -> None:
+        self.export_csv_button.setEnabled(True)
+        self.show_status(message, ok)
+        if not ok:
+            show_problem(self, "List not saved", message)

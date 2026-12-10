@@ -28,6 +28,7 @@ from scone.ui.library_tab import (
     MISSING_TEXT,
     STATUS_COLUMN,
     format_size,
+    unused_name,
 )
 from scone.ui.main_window import MainWindow
 
@@ -513,6 +514,85 @@ def test_importing_the_same_file_again_is_refused_as_a_duplicate(
     assert "already in the library" in window.status_label.text()
     assert recording_id in window.status_label.text(), "the message names the existing record"
     assert not tab.import_button.isEnabled() and not tab.import_selected_button.isEnabled()
+
+
+def test_export_copies_the_recording_to_the_chosen_folder(window, qtbot, tmp_path, monkeypatch):
+    destination = tmp_path / "usb-stick"
+    monkeypatch.setattr(library_tab, "ask_export_folder", lambda parent: destination)
+    done = []
+    monkeypatch.setattr(library_tab, "show_done", lambda *args: done.append(args))
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
+    tab.export_selected()
+    qtbot.waitUntil(lambda: "Exported" in window.status_label.text(), timeout=5000)
+    assert (destination / f"{recording.recording_id}__{recording.original_filename}").exists()
+    assert (destination / f"{recording.recording_id}.json").exists()
+    assert "Exported" in tab.details_dialog.message_label.text()
+    assert len(done) == 1 and done[0][3] == destination, "a pop-up confirms where it went"
+    assert tab.details_dialog.export_button.isVisibleTo(tab.details_dialog)
+
+
+def test_export_failure_is_reported_not_hidden(window, qtbot, tmp_path, monkeypatch):
+    monkeypatch.setattr(library_tab, "ask_export_folder", lambda parent: tmp_path)
+    monkeypatch.setattr(library_tab, "show_done", lambda *args: None)
+    problems = []
+    monkeypatch.setattr(library_tab, "show_problem", lambda *args: problems.append(args))
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
+    tab.export_selected()
+    qtbot.waitUntil(lambda: "Exported" in window.status_label.text(), timeout=5000)
+    tab.export_selected()  # same folder again: the copy already exists, nothing is overwritten
+    qtbot.waitUntil(lambda: "was not exported" in window.status_label.text(), timeout=5000)
+    assert len(problems) == 1 and "another folder" in problems[0][2]
+    assert tab.details_dialog.export_button.isVisibleTo(tab.details_dialog), "can try again"
+
+
+def test_csv_name_suggestion_never_reuses_a_taken_name(tmp_path):
+    first = unused_name(tmp_path, "scone-recordings", ".csv")
+    assert first.name == "scone-recordings.csv"
+    first.write_text("x")
+    assert unused_name(tmp_path, "scone-recordings", ".csv").name == "scone-recordings-2.csv"
+
+
+def test_success_pop_up_offers_show_in_folder(window, qtbot, tmp_path, monkeypatch):
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url) or True)
+    box = library_tab.show_done(window, "Export finished", "Done.", tmp_path)
+    assert box.isVisible()
+    show = next(b for b in box.buttons() if b.text() == "Show in folder")
+    show.click()
+    assert opened and opened[0].toLocalFile() == str(tmp_path).replace("\\", "/")
+
+
+def test_show_problem_does_not_block(window, qtbot):
+    box = library_tab.show_problem(window, "Title", "Something went wrong.")
+    assert box.isVisible() and box.text() == "Something went wrong."
+    box.close()
+
+
+def test_export_asks_and_does_nothing_if_cancelled(window, qtbot, monkeypatch):
+    monkeypatch.setattr(library_tab, "ask_export_folder", lambda parent: None)
+    tab, _recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
+    tab.export_selected()
+    assert tab._export_worker is None
+
+
+def test_export_list_as_csv(window, qtbot, tmp_path, monkeypatch):
+    csv_path = tmp_path / "results.csv"
+    monkeypatch.setattr(library_tab, "ask_csv_path", lambda parent, suggested: csv_path)
+    problems = []
+    monkeypatch.setattr(library_tab, "show_problem", lambda *args: problems.append(args))
+    done = []
+    monkeypatch.setattr(library_tab, "show_done", lambda *args: done.append(args))
+    tab = window.library_tab
+    tab.apply_search(SearchQuery(text="another_test"))
+    _library_rows(qtbot, window, 1)
+    tab.export_csv()
+    qtbot.waitUntil(lambda: "Saved 1 recording" in window.status_label.text(), timeout=5000)
+    lines = csv_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2, "a header plus the one recording that matched the search"
+    assert len(done) == 1 and str(csv_path) in done[0][2]
+    tab.export_csv()  # the file exists now: refused, never overwritten
+    qtbot.waitUntil(lambda: "was not saved" in window.status_label.text(), timeout=5000)
+    assert len(problems) == 1, "a refusal pops up a warning, not just the status bar"
 
 
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):
