@@ -1,6 +1,6 @@
 """F4 Storage, integrity and export: acceptance tests.
 
-Owner: TBD. Remove the skip mark from each test as you make it pass.
+Owner: Josh Leong. Remove the skip mark from each test as you make it pass.
 """
 
 from __future__ import annotations
@@ -17,11 +17,12 @@ from scone.errors import (
     IntegrityError,
     OperationCancelledError,
     StorageError,
+    UnreadableFileError,
 )
 from scone.models import FrameTiming
 from scone.progress import CancelToken
 from scone.storage.export import Exporter
-from scone.storage.integrity import sha256_file
+from scone.storage.integrity import copy_with_sha256, sha256_file
 from scone.storage.library import PART_SUFFIX, LibraryStore
 
 SKIP = "F4 not implemented"
@@ -41,12 +42,10 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_sha256_matches_hashlib(source):
     assert sha256_file(source) == digest(source)
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_sha256_reads_in_chunks_with_progress(source):
     calls = []
     sha256_file(source, chunk_size=1024 * 1024, progress=lambda *a: calls.append(a))
@@ -54,12 +53,100 @@ def test_sha256_reads_in_chunks_with_progress(source):
     assert calls[-1][0] == calls[-1][1] == source.stat().st_size
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_sha256_can_be_cancelled(source):
     cancel = CancelToken()
     cancel.cancel()
     with pytest.raises(OperationCancelledError):
         sha256_file(source, cancel=cancel)
+
+
+# --- Extra F4 checksum and copy tests (beyond the skeleton's acceptance tests) ---------------
+
+
+def cancel_after_first_chunk():
+    """A CancelToken plus a progress callback that presses Cancel after the first chunk."""
+    cancel = CancelToken()
+    calls = []
+
+    def progress(*args):
+        calls.append(args)
+        cancel.cancel()
+
+    return cancel, progress, calls
+
+
+def test_sha256_of_missing_file_gives_plain_message(tmp_path):
+    with pytest.raises(UnreadableFileError) as info:
+        sha256_file(tmp_path / "nope.cine")
+    assert info.value.user_message  # plain-language sentence for the user
+    assert "nope.cine" in info.value.detail  # technical detail kept for logs
+
+
+def test_sha256_of_empty_file(tmp_path):
+    empty = tmp_path / "empty.cine"
+    empty.write_bytes(b"")
+    calls = []
+    assert sha256_file(empty, progress=lambda *a: calls.append(a)) == hashlib.sha256().hexdigest()
+    assert calls == [(0, 0, "Checking empty.cine")]
+
+
+def test_sha256_cancel_part_way_through(source):
+    cancel, progress, calls = cancel_after_first_chunk()
+    with pytest.raises(OperationCancelledError):
+        sha256_file(source, chunk_size=1024 * 1024, progress=progress, cancel=cancel)
+    assert len(calls) == 1  # stopped straight after the first chunk
+
+
+def test_sha256_rejects_bad_chunk_size(source):
+    with pytest.raises(ValueError):
+        sha256_file(source, chunk_size=0)
+
+
+def test_copy_with_sha256_makes_identical_copy(tmp_path, source):
+    before = (source.read_bytes(), source.stat().st_mtime_ns)
+    calls = []
+    sha, size = copy_with_sha256(
+        source, tmp_path / "copy.cine", chunk_size=1024 * 1024, progress=lambda *a: calls.append(a)
+    )
+    assert (tmp_path / "copy.cine").read_bytes() == source.read_bytes()
+    assert sha == digest(source)
+    assert size == source.stat().st_size
+    assert calls[-1][0] == calls[-1][1] == size
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == before  # source untouched
+
+
+def test_copy_with_sha256_never_overwrites(tmp_path, source):
+    existing = tmp_path / "copy.cine"
+    existing.write_bytes(b"precious")
+    with pytest.raises(FileExistsError):
+        copy_with_sha256(source, existing)
+    assert existing.read_bytes() == b"precious"
+
+
+def test_copy_with_sha256_cancel_removes_partial_copy(tmp_path, source):
+    cancel, progress, _ = cancel_after_first_chunk()
+    with pytest.raises(OperationCancelledError):
+        copy_with_sha256(
+            source, tmp_path / "copy.cine", chunk_size=1024 * 1024, progress=progress, cancel=cancel
+        )
+    assert not (tmp_path / "copy.cine").exists()
+
+
+def test_copy_with_sha256_missing_source_creates_nothing(tmp_path):
+    with pytest.raises(UnreadableFileError):
+        copy_with_sha256(tmp_path / "nope.cine", tmp_path / "copy.cine")
+    assert not (tmp_path / "copy.cine").exists()
+
+
+def test_copy_with_sha256_failure_part_way_removes_partial_copy(tmp_path, source):
+    """Simulate the disk filling up after the first chunk has been written."""
+
+    def disk_full(*args):
+        raise OSError(28, "No space left on device")
+
+    with pytest.raises(OSError):
+        copy_with_sha256(source, tmp_path / "copy.cine", chunk_size=1024 * 1024, progress=disk_full)
+    assert not (tmp_path / "copy.cine").exists()
 
 
 @pytest.mark.skip(reason=SKIP)
