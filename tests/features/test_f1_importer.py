@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import struct
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -113,6 +114,17 @@ def test_corrupt_header_is_unreadable(tmp_path):
 def test_offset_table_beyond_end_is_unreadable(tmp_path):
     path = tmp_path / "cut.cine"
     path.write_bytes(cine_bytes()[:100])  # header intact, offset table missing
+    assert CineValidator().validate(path, no_duplicates).issues[0].code == IssueCode.UNREADABLE
+
+
+def test_zero_annotation_size_is_unreadable(tmp_path):
+    data = bytearray(cine_bytes())
+    image_count = struct.unpack_from("<I", data, 20)[0]
+    off_image_offsets = struct.unpack_from("<I", data, 32)[0]
+    last_offset = struct.unpack_from("<q", data, off_image_offsets + (image_count - 1) * 8)[0]
+    struct.pack_into("<I", data, last_offset, 0)
+    path = tmp_path / "bad_annotation.cine"
+    path.write_bytes(bytes(data))
     assert CineValidator().validate(path, no_duplicates).issues[0].code == IssueCode.UNREADABLE
 
 

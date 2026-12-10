@@ -49,6 +49,16 @@ class CineValidator:
     ``OffImageOffsets`` (header byte 32, uint32) and has ``ImageCount`` entries,
     ``annotation_size`` is the uint32 stored at that offset (8 in the lab files), and
     ``biSizeImage`` comes from the BITMAPINFOHEADER at ``OffImageHeader``.
+
+    The header is parsed with stdlib ``struct`` rather than ``cinereader.read_metadata``: it
+    reads only a few bytes and works on files whose setup block is damaged. The field order and
+    types match cinereader 1.4.3's own parser (VERIFIED by reading its source), as does the
+    frame layout (annotation size u32, then frame data at ``offset + annotation_size``).
+
+    UNVERIFIED:
+        * Compressed files (``Compression != 0``): ``biSizeImage`` may not be the stored frame
+          size, so such a file may be reported INCOMPLETE. Both lab files are uncompressed.
+        * Annotation sizes other than 8 (the only value seen in lab files).
     """
 
     def validate(
@@ -60,11 +70,31 @@ class CineValidator:
     ) -> ValidationResult:
         """Check one file and return every problem found.
 
-        Checks, in order, stopping at the first error: supported format, opens and header
-        parses, complete (exact size), SHA-256 (streamed, with progress and cancel), duplicate.
+        Checks, in order, stopping at the first error:
 
-        Never raises for a bad file: every problem becomes a ValidationIssue with a
-        plain-language message. Only OperationCancelledError propagates.
+        1. Extension is in :data:`SUPPORTED_EXTENSIONS`, else UNSUPPORTED_FORMAT.
+        2. The file exists and opens (else UNREADABLE), then starts with ``b"CI"`` (else
+           UNSUPPORTED_FORMAT). The file must be opened before its magic bytes can be read.
+        3. Header parses, else UNREADABLE.
+        4. Complete: actual size == expected size, else INCOMPLETE saying by how much. If the
+           file ends before its last frame starts, the expected size is unknown (``None``).
+        5. SHA-256 via ``scone.storage.integrity.sha256_file`` (streamed, with progress and
+           cancel), stored in ``ValidationResult.sha256``.
+        6. ``find_by_checksum(sha256)`` returns an ID -> DUPLICATE naming that ID.
+
+        Args:
+            path: File chosen by the user.
+            find_by_checksum: Returns the ID of a stored recording with that SHA-256, or None.
+            progress: Optional progress callback (bytes hashed / total bytes).
+            cancel: Optional cancel token.
+
+        Returns:
+            A ValidationResult; ``ok`` is True only if every check passed, and then ``sha256``
+            is set.
+
+        Errors:
+            Never raises for a bad file: every problem becomes a ValidationIssue with a
+            plain-language message. Only OperationCancelledError propagates.
         """
         path = Path(path)
         check_cancelled(cancel)
@@ -219,6 +249,9 @@ def _expected_size(handle: BinaryIO, actual_size: int) -> int | None:
     if last_offset + _ANNOTATION_SIZE.size > actual_size:
         return None
     annotation_size = _read_at(handle, last_offset, _ANNOTATION_SIZE)
+    if annotation_size < _ANNOTATION_SIZE.size:
+        # The size field counts itself, so it is at least 4. cinereader 1.4.3 refuses 0.
+        raise _CorruptHeaderError(f"annotation size of last image is {annotation_size}")
     return last_offset + annotation_size + bi_size_image
 
 
