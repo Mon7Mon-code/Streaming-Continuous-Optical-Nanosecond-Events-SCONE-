@@ -16,7 +16,7 @@ Covers US-07 (store without overwriting), US-09 (retrieve), NFR-01 (integrity), 
 | `integrity.py` | `sha256_file` (fingerprint a file) and `copy_with_sha256` (copy + fingerprint in one pass) | Done |
 | `library.py` | `LibraryStore`: library paths, free-space check, path safety | Done |
 | `library.py` | `LibraryStore`: verified `store` | Done |
-| `library.py` | `LibraryStore`: JSON sidecars | To do |
+| `library.py` | `LibraryStore`: JSON sidecars | Done |
 | `export.py` | `Exporter`: verified copy + JSON to a chosen folder, search results as CSV | To do |
 
 ## Core ideas
@@ -104,7 +104,9 @@ cannot hold experiment details itself, so the sidecar keeps them **with the vide
 details survive even without the database, and MATLAB (`jsondecode(fileread(p))`) and
 Python (`json.load`) can read them directly. Sidecars are written to a temporary file and
 swapped in with `os.replace`, so a crash never leaves half a sidecar. Editing details
-rewrites the sidecar; the video is never touched.
+rewrites the sidecar; the video is never touched. The JSON is plain ASCII (e.g. `µ` is
+written as `\u00b5`) and contains no `NaN`, so every JSON reader, including older MATLAB
+versions, can open it.
 
 ## Export (`Exporter`)
 - **One recording:** a verified NEW copy of the `.cine` plus its JSON into a folder the user
@@ -128,7 +130,9 @@ real lab files). Skeleton acceptance tests are un-skipped as each part lands; ex
 cover cancelling part-way, empty and missing files, disk-full during a copy, time zones,
 Windows-illegal file names, unsafe library paths, free-space messages, refusing
 to overwrite (including a file appearing mid-copy), leftover `.part` files, drives without
-hard links, a failed re-check, and cancelling during the re-check. Run `python -m pytest` and `ruff check .` before every commit.
+hard links, a failed re-check, and cancelling during the re-check. Sidecar tests cover
+round-tripping, replacing after an edit, missing and damaged sidecars, NaN values, a failed
+replace keeping the old version, unsafe IDs, and ASCII output for MATLAB. Run `python -m pytest` and `ruff check .` before every commit.
 
 ---
 
@@ -318,6 +322,57 @@ Any other `OSError` → `StorageError` ("…could not be moved into place…").
 - `_remove_empty_folders(folders)`: `rmdir` each, deepest first, stopping at the first that
   is not empty. `rmdir` refuses non-empty folders, so this can never delete files.
 
+## `library.py` (sidecars)
+
+### `sidecar_path(recording) -> Path`
+`absolute_path(recording.library_path)` with the file name replaced by `<ID>.json`, so the
+sidecar always sits next to the `.cine` copy. Raises `StorageError` if the ID is empty,
+`.` or `..`, or contains a character from `_UNSAFE_FILENAME_CHARS` (which includes `/` and
+`\`), so an ID can never point outside the date folder. Also used by export.
+
+### `write_sidecar(recording, frame_timing=None) -> Path`
+Writes or **replaces** `<ID>.json` (replacing is allowed for sidecars, never for
+recordings). Called by the import service after `store`, by the import service again to
+mark a failed import, and by `RecordService` after an edit.
+
+1. `sidecar_path(recording)`.
+2. Build the text **before touching the disk**:
+   `json.dumps(build_sidecar(recording, frame_timing), indent=2, allow_nan=False)`.
+   - `ensure_ascii` (default on): non-ASCII characters become `\uXXXX` escapes, so the file
+     is pure ASCII and any reader decodes it correctly.
+   - `allow_nan=False`: `NaN`/`Infinity` are not valid JSON → `ValueError` →
+     `StorageError` ("…values are not valid numbers."). Nothing is written.
+3. `mkdir(parents=True)` for the folder (a sidecar may be written before or without a copy,
+   e.g. in tests).
+4. `_write_text_atomically(path, text + "\n")`. Any `OSError` in 3–4 → `StorageError`
+   ("…check the drive is connected…").
+5. Returns the sidecar's absolute path.
+
+### `read_frame_timing(recording) -> FrameTiming | None`
+Used by `RecordService` (edit: read timing, then rewrite the sidecar) and by export.
+
+- No sidecar file → `None`.
+- Sidecar without a `frame_timing` key → `None`.
+- Otherwise returns `FrameTiming.from_dict(content["frame_timing"])`.
+
+It deliberately checks **only** what it needs: valid UTF-8 JSON, a JSON object,
+`schema_version == SIDECAR_SCHEMA_VERSION` and a well-formed `frame_timing`. It does not
+parse the whole recording. If it did, a damaged unrelated field would make every edit fail,
+and editing is how the user rewrites (and so repairs) the sidecar.
+
+Errors: `OSError`, `ValueError` (bad JSON, bad UTF-8, wrong version, bad numbers, list
+lengths that differ), `KeyError` and `TypeError` (wrong shape) all become `StorageError`
+("The details file for <ID> could not be read. It may be damaged.").
+
+### `_write_text_atomically(path, text)`
+Readers only ever see the old file or the new one, never half of one.
+1. `tempfile.mkstemp` in the **same folder**, named `.<name>.<random>.tmp` (same drive, so
+   the final rename is a single operation; the leading dot hides it in most file browsers).
+2. Write as UTF-8 with `\n` line endings (identical bytes on Windows and macOS), `flush`,
+   `fsync`.
+3. `os.replace(temp, path)`: atomically swaps the new file in, replacing any old version.
+4. On any `BaseException` the temp file is deleted and the old sidecar is left untouched.
+
 ## Design decisions log
 | Decision | Choice | Reason |
 |---|---|---|
@@ -337,3 +392,7 @@ Any other `OSError` → `StorageError` ("…could not be moved into place…").
 | Cancel during re-check | Delete the copy | Not catalogued yet, so it would be an orphan |
 | Failed store | Remove date folders it created (if empty) | Library stays tidy |
 | Store progress | Two passes: `Copying…` then `Checking…` | Honest about the verification pass |
+| Sidecar writes | Temp file in the same folder + `fsync` + `os.replace` | Never half a sidecar; old version kept on failure |
+| Sidecar encoding | ASCII JSON (`\u` escapes), `\n` line endings, no `NaN` | Readable by every JSON reader, including older MATLAB |
+| Reading timing | Check only version + timing, not every field | A damaged field must not block the edit that would repair it |
+| Recording ID as file name | Refuse unsafe IDs | An ID can never point outside the date folder |

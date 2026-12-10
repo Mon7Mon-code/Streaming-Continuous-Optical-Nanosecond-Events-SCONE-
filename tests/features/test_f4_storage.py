@@ -21,7 +21,7 @@ from scone.errors import (
     StorageError,
     UnreadableFileError,
 )
-from scone.models import FrameTiming
+from scone.models import FrameTiming, RecordingStatus
 from scone.progress import CancelToken
 from scone.storage.export import Exporter
 from scone.storage.integrity import copy_with_sha256, sha256_file
@@ -312,7 +312,6 @@ def test_not_enough_space_is_reported_before_copying(tmp_path):
     assert "space" in info.value.user_message.lower() or "full" in info.value.user_message
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_sidecar_is_written_next_to_file_and_round_trips(tmp_path, make_recording):
     store = LibraryStore(tmp_path / "lib")
     recording = make_recording()
@@ -322,6 +321,111 @@ def test_sidecar_is_written_next_to_file_and_round_trips(tmp_path, make_recordin
     assert content["recording_id"] == recording.recording_id
     assert content["sha256"] == recording.sha256
     assert store.read_frame_timing(recording) == timing
+
+
+# --- Extra F4 sidecar tests ----------------------------------------------------------------
+
+
+def test_sidecar_sits_next_to_the_stored_recording(tmp_path, source, make_recording):
+    store = LibraryStore(tmp_path / "lib")
+    stored = store.store(source, RID, WHEN, digest(source))
+    recording = make_recording(recording_id=RID, library_path=stored.library_path)
+    sidecar = store.write_sidecar(recording)
+    assert sidecar == store.absolute_path(stored.library_path).with_name(f"{RID}.json")
+    assert json.loads(sidecar.read_text("utf-8"))["schema_version"] == 1
+
+
+def test_sidecar_can_be_replaced_after_an_edit(tmp_path, make_recording):
+    store = LibraryStore(tmp_path / "lib")
+    timing = FrameTiming((1, 2), (5.5, 11.0))
+    store.write_sidecar(make_recording(), timing)
+    edited = make_recording(status=RecordingStatus.DETAILS_INCOMPLETE)
+    sidecar = store.write_sidecar(edited, store.read_frame_timing(edited))
+    content = json.loads(sidecar.read_text("utf-8"))
+    assert content["status"] == RecordingStatus.DETAILS_INCOMPLETE.value
+    assert store.read_frame_timing(edited) == timing  # timing kept through the edit
+    assert [p.name for p in sidecar.parent.iterdir()] == [sidecar.name]  # no temp files left
+
+
+def test_read_frame_timing_none_when_no_sidecar_or_no_timing(tmp_path, make_recording):
+    store = LibraryStore(tmp_path / "lib")
+    recording = make_recording()
+    assert store.read_frame_timing(recording) is None
+    store.write_sidecar(recording)
+    assert store.read_frame_timing(recording) is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{ not json",
+        "[1, 2, 3]",
+        '{"schema_version": 99}',
+        '{"schema_version": 1, "frame_timing": {"frame_numbers": [1]}}',
+        '{"schema_version": 1, "frame_timing": {"frame_numbers": [1], '
+        '"time_from_trigger_us": [1.0, 2.0]}}',
+    ],
+)
+def test_damaged_sidecar_gives_plain_message(tmp_path, make_recording, content):
+    store = LibraryStore(tmp_path / "lib")
+    recording = make_recording()
+    sidecar = store.sidecar_path(recording)
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_text(content, encoding="utf-8")
+    with pytest.raises(StorageError) as info:
+        store.read_frame_timing(recording)
+    assert "could not be read" in info.value.user_message
+
+
+def test_sidecar_with_unrelated_problem_still_gives_timing(tmp_path, make_recording):
+    """A bad field elsewhere must not block editing (which reads timing, then rewrites)."""
+    store = LibraryStore(tmp_path / "lib")
+    recording = make_recording()
+    sidecar = store.write_sidecar(recording, FrameTiming((1,), (2.0,)))
+    content = json.loads(sidecar.read_text("utf-8"))
+    content["imported_at_utc"] = "not a date"
+    sidecar.write_text(json.dumps(content), encoding="utf-8")
+    assert store.read_frame_timing(recording) == FrameTiming((1,), (2.0,))
+
+
+def test_sidecar_refuses_not_a_number_and_writes_nothing(tmp_path, make_recording):
+    store = LibraryStore(tmp_path / "lib")
+    recording = make_recording()
+    with pytest.raises(StorageError):
+        store.write_sidecar(recording, FrameTiming((1,), (float("nan"),)))
+    assert library_files(tmp_path) == []
+
+
+def test_failed_sidecar_write_keeps_old_version(tmp_path, make_recording, monkeypatch):
+    store = LibraryStore(tmp_path / "lib")
+    recording = make_recording()
+    sidecar = store.write_sidecar(recording, FrameTiming((1,), (2.0,)))
+    before = sidecar.read_text("utf-8")
+
+    def replace_fails(*args):
+        raise PermissionError("file is open in another program")
+
+    monkeypatch.setattr(os, "replace", replace_fails)
+    with pytest.raises(StorageError):
+        store.write_sidecar(make_recording(status=RecordingStatus.FAILED))
+    monkeypatch.undo()
+    assert sidecar.read_text("utf-8") == before  # old version untouched
+    assert [p.name for p in sidecar.parent.iterdir()] == [sidecar.name]  # temp file removed
+
+
+@pytest.mark.parametrize("bad_id", ["", "..", "../evil", "a/b", "a\\b", "x:y"])
+def test_sidecar_refuses_ids_that_are_not_safe_file_names(tmp_path, make_recording, bad_id):
+    with pytest.raises(StorageError):
+        LibraryStore(tmp_path / "lib").write_sidecar(make_recording(recording_id=bad_id))
+
+
+def test_sidecar_is_plain_ascii_json_for_matlab(tmp_path, make_recording):
+    store = LibraryStore(tmp_path / "lib")
+    recording = make_recording(original_filename="µbubbles_30359.cine")
+    sidecar = store.write_sidecar(recording)
+    raw = sidecar.read_bytes()
+    assert raw.isascii()  # "µ" is written as \u00b5, which every JSON reader understands
+    assert json.loads(raw)["original_filename"] == "µbubbles_30359.cine"
 
 
 def test_paths_outside_the_library_are_refused(tmp_path):

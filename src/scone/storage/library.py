@@ -25,9 +25,11 @@ library path back into a real location on disk, and it refuses anything outside 
 from __future__ import annotations
 
 import errno
+import json
 import os
 import re
 import shutil
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
@@ -38,7 +40,13 @@ from scone.errors import (
     StorageError,
     UnreadableFileError,
 )
-from scone.models import FrameTiming, Recording, StoredFile
+from scone.models import (
+    SIDECAR_SCHEMA_VERSION,
+    FrameTiming,
+    Recording,
+    StoredFile,
+    build_sidecar,
+)
 from scone.progress import CancelToken, ProgressCallback, check_cancelled
 from scone.storage.integrity import copy_with_sha256, sha256_file
 
@@ -272,7 +280,34 @@ class LibraryStore:
         Errors:
             StorageError.
         """
-        raise NotImplementedError("F4: owner TBD")
+        sidecar = self.sidecar_path(recording)
+
+        # Turn the recording into JSON text FIRST, before touching the disk, so a problem
+        # with the data can never leave a damaged file behind.
+        try:
+            # ensure_ascii (the default) writes characters such as "µ" as µ. Every JSON
+            # reader understands that, including older MATLAB versions whose fileread does not
+            # assume UTF-8. allow_nan=False refuses NaN/Infinity, which are not valid JSON and
+            # which MATLAB's jsondecode and other tools may reject.
+            text = json.dumps(build_sidecar(recording, frame_timing), indent=2, allow_nan=False)
+        except ValueError as error:
+            raise StorageError(
+                f"The details file for {recording.recording_id} could not be written because "
+                "some of its values are not valid numbers.",
+                detail=str(error),
+            ) from error
+
+        try:
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            _write_text_atomically(sidecar, text + "\n")
+        except OSError as error:
+            raise StorageError(
+                f"The details file for {recording.recording_id} could not be saved in the "
+                "library. Check that the library drive is connected and that you have "
+                "permission to write to it.",
+                detail=f"{sidecar}: {error}",
+            ) from error
+        return sidecar
 
     def read_frame_timing(self, recording: Recording) -> FrameTiming | None:
         """Return the frame timing saved in the recording's sidecar, or None if there is none.
@@ -280,7 +315,51 @@ class LibraryStore:
         Errors:
             StorageError if the sidecar exists but cannot be read.
         """
-        raise NotImplementedError("F4: owner TBD")
+        sidecar = self.sidecar_path(recording)
+        if not sidecar.exists():
+            return None
+        # Deliberately check only what we need (valid JSON, a schema version we understand and
+        # the frame timing), not every field. RecordService reads the timing and then rewrites
+        # the sidecar when details are edited, so a small problem elsewhere in the file must
+        # not stop the user from fixing the record.
+        try:
+            content = json.loads(sidecar.read_text(encoding="utf-8"))
+            if not isinstance(content, dict):
+                raise ValueError("sidecar is not a JSON object")
+            version = content.get("schema_version")
+            if version != SIDECAR_SCHEMA_VERSION:
+                raise ValueError(f"unsupported schema_version {version!r}")
+            timing = content.get("frame_timing")
+            return FrameTiming.from_dict(timing) if timing is not None else None
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            # OSError: cannot open; ValueError: bad JSON / bad UTF-8 / wrong version / bad
+            # numbers; KeyError, TypeError: frame_timing has the wrong shape.
+            raise StorageError(
+                f"The details file for {recording.recording_id} could not be read. It may be "
+                "damaged.",
+                detail=f"{sidecar}: {type(error).__name__}: {error}",
+            ) from error
+
+    def sidecar_path(self, recording: Recording) -> Path:
+        """Absolute path of ``<ID>.json``, in the same folder as the recording's .cine copy.
+
+        Errors:
+            StorageError if the library path is unsafe or the ID cannot be a file name.
+        """
+        recording_id = recording.recording_id
+        # The ID becomes a file name, so it must not contain characters that could add
+        # folders ("/", "\") or that Windows forbids, and must not be "." or "..".
+        if (
+            not recording_id
+            or recording_id in (".", "..")
+            or _UNSAFE_FILENAME_CHARS.search(recording_id)
+        ):
+            raise StorageError(
+                "This recording's ID cannot be used as a file name, so its details file "
+                "could not be found. The library database may be damaged.",
+                detail=f"recording_id={recording_id!r}",
+            )
+        return self.absolute_path(recording.library_path).with_name(f"{recording_id}.json")
 
     def absolute_path(self, library_path: str) -> Path:
         """Turn a library path (relative) into an absolute path under the root.
@@ -412,3 +491,27 @@ def _remove_empty_folders(folders: list[Path]) -> None:
             folder.rmdir()
         except OSError:
             return
+
+
+def _write_text_atomically(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` so that readers only ever see the old or the new file.
+
+    1. Write to a uniquely named temporary file in the SAME folder (so the final step is a
+       rename within one drive, which the operating system does in one go).
+    2. flush + fsync, so the new content is really on disk.
+    3. ``os.replace`` swaps it into place, replacing any old version in one step.
+
+    If anything fails, the temporary file is deleted and the old file is left as it was. A
+    crash part-way leaves at worst a stray ``.tmp`` file, never half a sidecar.
+    """
+    handle, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
