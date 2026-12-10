@@ -18,8 +18,6 @@ import pytest
 from scone.errors import MetadataExtractionError
 from scone.metadata.extractor import CineMetadataExtractor
 
-SKIP = "F2 not implemented"
-
 # TriggerTime of 30359.cine as read by cinereader 1.4.3.
 TRIGGER_30359 = 7603817486120015063
 
@@ -124,7 +122,6 @@ def test_frames_are_never_loaded(patched_reader, monkeypatch):
     CineMetadataExtractor().extract(Path("x.cine"))
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_frame_timing_has_one_time_per_saved_frame(monkeypatch, patched_reader):
     import cinereader
 
@@ -135,7 +132,6 @@ def test_frame_timing_has_one_time_per_saved_frame(monkeypatch, patched_reader):
     assert timing.time_from_trigger_us == (55.5, 61.1, 66.6)
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_file_without_time_block_gives_no_frame_timing(monkeypatch, patched_reader):
     import cinereader
 
@@ -146,3 +142,48 @@ def test_file_without_time_block_gives_no_frame_timing(monkeypatch, patched_read
 
     monkeypatch.setattr(cinereader, "read_time_from_trigger", no_time_block)
     assert CineMetadataExtractor().extract_frame_timing(Path("x.cine")) is None
+
+
+@pytest.mark.parametrize(
+    ("first_frame", "from_cinereader", "expected"),
+    [
+        # Trigger at hh:mm:59.9, frames 0.2 s later in the next minute: cinereader is 60 s low.
+        (200, [-59_800_000.0, -59_799_000.0], [200_000.0, 201_000.0]),
+        # Trigger at hh:mm:00.1, pre-trigger frames in the previous minute: 60 s high.
+        (-200, [59_800_000.0, 59_801_000.0], [-200_000.0, -199_000.0]),
+        # Trigger at hh:mm:00.0, recording crosses into the next minute part-way through.
+        (59_999, [59_999_000.0, 0.0], [59_999_000.0, 60_000_000.0]),
+    ],
+)
+def test_frame_times_are_corrected_across_a_minute_boundary(
+    monkeypatch, patched_reader, first_frame, from_cinereader, expected
+):
+    import cinereader
+
+    patched_reader(fake_metadata(FrameRate=1000.0, ImageCount=2, FirstImageNo=first_frame))
+    monkeypatch.setattr(cinereader, "read_time_from_trigger", lambda md, path: from_cinereader)
+    timing = CineMetadataExtractor().extract_frame_timing(Path("x.cine"))
+    assert timing.time_from_trigger_us == pytest.approx(expected)
+
+
+def test_frame_times_are_left_alone_without_a_frame_rate(monkeypatch, patched_reader):
+    import cinereader
+
+    patched_reader(fake_metadata(FrameRate=None, ImageCount=2, FirstImageNo=200))
+    monkeypatch.setattr(cinereader, "read_time_from_trigger", lambda md, path: [-59.8e6, -59.7e6])
+    timing = CineMetadataExtractor().extract_frame_timing(Path("x.cine"))
+    assert timing.time_from_trigger_us == (-59.8e6, -59.7e6)
+
+
+def test_frame_timing_failure_becomes_plain_language_error(monkeypatch, patched_reader):
+    import cinereader
+
+    patched_reader(fake_metadata())
+
+    def broken_time_block(md, path):
+        raise ValueError("cannot reshape array")
+
+    monkeypatch.setattr(cinereader, "read_time_from_trigger", broken_time_block)
+    with pytest.raises(MetadataExtractionError) as info:
+        CineMetadataExtractor().extract_frame_timing(Path("x.cine"))
+    assert "cannot reshape array" in (info.value.detail or "")

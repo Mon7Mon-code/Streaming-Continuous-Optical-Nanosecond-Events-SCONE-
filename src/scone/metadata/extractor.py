@@ -102,12 +102,13 @@ class CineMetadataExtractor:
         ``times = cinereader.read_time_from_trigger(md, p)`` (microseconds, one per saved
         frame); frame numbers are ``md.FirstImageNo + i``.
 
-        Known cinereader 1.4.3 limitations to handle or document:
+        Known cinereader 1.4.3 limitations, and how they are handled:
 
-        * the times are built from seconds-within-the-minute, so they are wrong if frames and
-          trigger fall in different minutes;
+        * the times are built from seconds-within-the-minute, so they are off by a whole
+          number of minutes if frames and trigger fall in different minutes. Corrected here
+          with :func:`_correct_minute_wrap`;
         * if the file has no time block (tag 1002), ``read_timestamps`` raises
-          UnboundLocalError.
+          UnboundLocalError. Returned as None.
 
         Returns:
             FrameTiming, or None if the file has no usable timestamps.
@@ -116,7 +117,25 @@ class CineMetadataExtractor:
             MetadataExtractionError for unexpected failures. The import service turns this into
             a warning and continues without timestamps.
         """
-        raise NotImplementedError("F2: owner TBD")
+        import cinereader
+
+        try:
+            md = cinereader.read_metadata(str(path))
+            try:
+                times = cinereader.read_time_from_trigger(md, str(path))
+            except UnboundLocalError:
+                return None  # no time block (tag 1002) in this file
+            first = int(md.FirstImageNo)
+            frame_numbers = tuple(first + i for i in range(len(times)))
+            times_us = _correct_minute_wrap(
+                frame_numbers, [float(t) for t in times], _as_float(getattr(md, "FrameRate", None))
+            )
+            return FrameTiming(frame_numbers=frame_numbers, time_from_trigger_us=tuple(times_us))
+        except Exception as error:
+            raise MetadataExtractionError(
+                user_message="The frame times could not be read from this file.",
+                detail=f"{path.name}: {error!r}",
+            ) from error
 
 
 def _camera_metadata_from(md: Any) -> CameraMetadata:
@@ -142,6 +161,32 @@ def _camera_metadata_from(md: Any) -> CameraMetadata:
         software_version=_as_text(attr("software_version")),
         description=None,
     )
+
+
+_MINUTE_US = 60_000_000.0
+
+
+def _correct_minute_wrap(
+    frame_numbers: tuple[int, ...], times_us: list[float], frame_rate_fps: float | None
+) -> list[float]:
+    """Undo cinereader's whole-minute errors in times from the trigger.
+
+    cinereader subtracts the trigger's seconds-within-the-minute from each frame's
+    seconds-within-the-minute, so a frame in a different minute from the trigger is off by
+    an exact multiple of 60 s. The frame number tells us roughly when the frame should be
+    (frame_number / frame_rate after the trigger), so we add back the whole number of
+    minutes closest to the difference. This is correct as long as the camera clock and the
+    frame counter agree to within 30 s. Without a usable frame rate the times are returned
+    unchanged.
+    """
+    if not frame_rate_fps or frame_rate_fps <= 0:
+        return times_us
+    corrected = []
+    for number, time_us in zip(frame_numbers, times_us, strict=True):
+        expected_us = number / frame_rate_fps * 1e6
+        minutes = round((expected_us - time_us) / _MINUTE_US)
+        corrected.append(time_us + minutes * _MINUTE_US)
+    return corrected
 
 
 def _as_int(value: Any) -> int | None:
