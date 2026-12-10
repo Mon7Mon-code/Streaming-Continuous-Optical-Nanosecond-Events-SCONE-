@@ -17,7 +17,7 @@ Covers US-07 (store without overwriting), US-09 (retrieve), NFR-01 (integrity), 
 | `library.py` | `LibraryStore`: library paths, free-space check, path safety | Done |
 | `library.py` | `LibraryStore`: verified `store` | Done |
 | `library.py` | `LibraryStore`: JSON sidecars | Done |
-| `export.py` | `Exporter`: verified copy + JSON to a chosen folder, search results as CSV | To do |
+| `export.py` | `Exporter`: verified copy + JSON to a chosen folder, search results as CSV | Done |
 
 ## Core ideas
 
@@ -109,10 +109,19 @@ written as `\u00b5`) and contains no `NaN`, so every JSON reader, including olde
 versions, can open it.
 
 ## Export (`Exporter`)
-- **One recording:** a verified NEW copy of the `.cine` plus its JSON into a folder the user
-  picks. Never overwrites; partial files are removed on failure; the library is unchanged.
+- **One recording:** a NEW copy of the `.cine` plus its JSON into a folder the user picks.
+  The copy is fingerprinted while copying and must match the fingerprint recorded at
+  import, so a damaged library file is never handed out as good. Never overwrites; refuses
+  to export into the library itself; partial files are removed on failure or Cancel; the
+  library is only ever read.
 - **Search results:** one CSV row per recording with every field (tags joined with `;`),
-  readable by Excel, MATLAB `readtable` and pandas.
+  readable by Excel, MATLAB `readtable` and pandas. Column names match the JSON field names.
+
+```
+out/
+  SCN-20261201-143205-7f3a__30359.cine   ← same name as in the library
+  SCN-20261201-143205-7f3a.json          ← same content as the sidecar, incl. frame timing
+```
 
 ## Errors used
 | Situation | Error |
@@ -122,7 +131,8 @@ versions, can open it.
 | Destination exists, cannot write, path outside library | `StorageError` |
 | Fingerprint mismatch | `IntegrityError` |
 | User pressed Cancel | `OperationCancelledError` |
-| Export problem | `ExportError` |
+| Export problem (incl. missing library file, damaged sidecar) | `ExportError` |
+| Library copy no longer matches its recorded fingerprint (on export) | `IntegrityError` |
 
 ## Testing
 `tests/features/test_f4_storage.py` uses only temporary folders and synthetic bytes (never
@@ -132,7 +142,11 @@ Windows-illegal file names, unsafe library paths, free-space messages, refusing
 to overwrite (including a file appearing mid-copy), leftover `.part` files, drives without
 hard links, a failed re-check, and cancelling during the re-check. Sidecar tests cover
 round-tripping, replacing after an edit, missing and damaged sidecars, NaN values, a failed
-replace keeping the old version, unsafe IDs, and ASCII output for MATLAB. Run `python -m pytest` and `ruff check .` before every commit.
+replace keeping the old version, unsafe IDs, and ASCII output for MATLAB. Export tests
+cover the JSON content (incl. frame timing), progress, existing files, a missing or damaged
+library file, Cancel, failure after the JSON is written, exporting into the library,
+a damaged sidecar, and CSV round-trips (every column once, tags, quotes, new lines, empty
+cells, header-only, refusing to overwrite, missing folder). Run `python -m pytest` and `ruff check .` before every commit.
 
 ---
 
@@ -288,7 +302,7 @@ Step by step:
    - `UnreadableFileError` and `OperationCancelledError` pass through unchanged.
 4. **Compare** the copy's fingerprint with `expected_sha256`; mismatch → `IntegrityError`.
    Then one last `check_cancelled`, so Cancel still works between copy and rename.
-5. **Rename** with `_rename_no_overwrite(part, final)`. A `finally` block always deletes
+5. **Rename** with `rename_no_overwrite(part, final)`. A `finally` block always deletes
    `part` (a no-op after a successful rename), so no `.part` file survives steps 4–5.
 6. **Re-check** with `_verify_final_copy`: `sha256_file(final)` (progress
    `"Checking <ID>__<name>"`, honours Cancel) and compare again:
@@ -303,7 +317,7 @@ Step by step:
 Progress: the bar fills once for the copy (`Copying…`) and once more for the re-check
 (`Checking…`), each counting bytes 0 → file size.
 
-### `_rename_no_overwrite(part, final)`
+### `rename_no_overwrite(part, final)`
 Moves `part` to `final` and refuses (`StorageError`) if `final` already exists.
 
 | System | Method | Why |
@@ -373,6 +387,69 @@ Readers only ever see the old file or the new one, never half of one.
 3. `os.replace(temp, path)`: atomically swaps the new file in, replacing any old version.
 4. On any `BaseException` the temp file is deleted and the old sidecar is left untouched.
 
+## `export.py`
+
+### `CSV_COLUMNS`
+The recording's own fields (`recording_id`, `original_filename`, `source_path`,
+`library_path`, `file_size_bytes`, `sha256`, `imported_at_utc`, `updated_at_utc`, `status`),
+then every key of `CameraMetadata().to_dict()`, then every key of
+`ExperimentMetadata().to_dict()`. Built from the shared models, so a field added there
+appears in the CSV automatically; names are the same as in the JSON. A test checks there are
+no duplicates.
+
+### `Exporter(store)`
+Holds the `LibraryStore` it exports from. Uses `store.absolute_path`,
+`store.sidecar_path` and `store.read_frame_timing`; never writes to the library.
+
+### `export_recording(recording, destination_dir, progress=None, cancel=None) -> Path`
+1. **Read the library side.** `absolute_path`, `sidecar_path` (for the JSON name) and
+   `read_frame_timing`. A `StorageError` (unsafe path, unsafe ID, damaged sidecar) becomes
+   `ExportError` with the same explanation. A missing `.cine` → `ExportError` ("…missing
+   from the library (expected at …)").
+2. **Build the JSON text** (`build_sidecar`, ASCII, `allow_nan=False`) before touching the
+   destination; `NaN` → `ExportError`.
+3. **Check the destination.** Refuse a folder that is the library or inside it
+   (`_is_inside`, after resolving links). Refuse if `<ID>__<name>.cine` or `<ID>.json`
+   already exists (nothing created). Create the folder if needed (`OSError` →
+   `ExportError`).
+4. **Copy** with `copy_with_sha256(library_copy, <cine>.part, …)`, progress
+   `"Exporting <ID>"`. `UnreadableFileError` → `ExportError` ("library drive may be…
+   faulty"); a leftover `.part` (`FileExistsError`) → `ExportError`, left alone; other
+   `OSError` → `_write_error` (`ENOSPC` gets an "ran out of space" message).
+5. **Verify**: the copy's fingerprint must equal `recording.sha256` (case-insensitive),
+   otherwise `IntegrityError` ("…no longer matches the fingerprint recorded when it was
+   imported…"). Then a last `check_cancelled`.
+6. **Write the JSON** with mode `"x"` (never overwrite), `\n` line endings, `fsync`.
+7. **Move** `.part` → `<ID>__<name>.cine` with `rename_no_overwrite`.
+8. Cleanup: any failure in 5–7 deletes the JSON if this export created it; a `finally`
+   always deletes the `.part`. The destination folder itself is left (the user chose it).
+
+Unlike `store`, there is no second re-hash: the copy was hashed as it was written and
+`fsync`-ed, and it is a disposable copy, while the library copy is the archive.
+
+### `export_csv(recordings, csv_path) -> Path`
+1. Build every row first (`_csv_row`), so a data problem cannot leave a partial file.
+2. Open `csv_path` with mode `"x"`: exists → `ExportError` (file untouched); other
+   `OSError` (e.g. folder missing) → `ExportError` ("…could not be created…").
+3. `csv.DictWriter` with `CSV_COLUMNS`: header row, then one row per recording. UTF-8, no
+   byte-order mark; the `csv` module quotes commas, quotes and line breaks correctly.
+4. `flush` + `fsync`. On any failure the half-written file is deleted, so a partial CSV is
+   never mistaken for a complete one.
+
+### `_csv_row(recording)`
+Flattens `recording.to_dict()`: record fields + `camera` + `experiment`. Tags are joined
+with `TAG_SEPARATOR` (`";"`). `None` → empty cell (blank in Excel, `NaN` in pandas, missing
+in MATLAB). Dates are the same ISO-8601 UTC text as in the JSON.
+
+### Known limitations
+- **No byte-order mark.** Excel on Windows may show non-ASCII characters (e.g. `µ` in notes)
+  wrongly when the CSV is double-clicked; *Data → From Text/CSV* with UTF-8 reads it
+  correctly. Adding a BOM would break the agreed "header starts with `recording_id`" check
+  and some tools.
+- **Spreadsheet formulas.** A note typed as `=…` would be treated as a formula if the CSV is
+  opened in Excel. The value is exported as typed, unchanged, so MATLAB and pandas get the
+  real data.
+
 ## Design decisions log
 | Decision | Choice | Reason |
 |---|---|---|
@@ -396,3 +473,9 @@ Readers only ever see the old file or the new one, never half of one.
 | Sidecar encoding | ASCII JSON (`\u` escapes), `\n` line endings, no `NaN` | Readable by every JSON reader, including older MATLAB |
 | Reading timing | Check only version + timing, not every field | A damaged field must not block the edit that would repair it |
 | Recording ID as file name | Refuse unsafe IDs | An ID can never point outside the date folder |
+| Export verification | Hash while copying, compare with the recorded fingerprint | Never hand out a damaged copy; no second pass needed for a disposable copy |
+| Export into the library | Refused | Exports are for sharing; the library must stay unchanged |
+| Exported file names | Same as in the library (`<ID>__<name>.cine`, `<ID>.json`) | Unique, and matches the archive |
+| CSV columns | Built from the shared models' `to_dict`, JSON names | Stays complete if fields are added |
+| CSV encoding | UTF-8, no BOM, `csv` module quoting | Works in pandas, MATLAB and Excel; matches the agreed header check |
+| `rename_no_overwrite` | Public, shared by store and export | One implementation of the no-overwrite move |

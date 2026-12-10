@@ -220,7 +220,7 @@ class LibraryStore:
                 check_cancelled(cancel)
 
                 # --- Step 4: rename .part -> final name, never overwriting. ---------------
-                _rename_no_overwrite(part, final)
+                rename_no_overwrite(part, final)
             finally:
                 part.unlink(missing_ok=True)  # no-op after a successful rename
 
@@ -417,7 +417,7 @@ def _gb(num_bytes: int) -> str:
     return f"{num_bytes / _BYTES_PER_GB:.1f} GB"
 
 
-def _rename_no_overwrite(part: Path, final: Path) -> None:
+def rename_no_overwrite(part: Path, final: Path) -> None:
     """Move ``part`` to ``final``, refusing if ``final`` exists. Never overwrites.
 
     * Windows: ``os.rename`` already refuses to replace an existing file, atomically.

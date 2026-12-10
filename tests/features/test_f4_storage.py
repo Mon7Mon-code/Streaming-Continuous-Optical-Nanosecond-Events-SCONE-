@@ -5,6 +5,8 @@ Owner: Josh Leong. Remove the skip mark from each test as you make it pass.
 
 from __future__ import annotations
 
+import csv
+import dataclasses
 import errno
 import hashlib
 import json
@@ -23,7 +25,7 @@ from scone.errors import (
 )
 from scone.models import FrameTiming, RecordingStatus
 from scone.progress import CancelToken
-from scone.storage.export import Exporter
+from scone.storage.export import CSV_COLUMNS, Exporter
 from scone.storage.integrity import copy_with_sha256, sha256_file
 from scone.storage.library import PART_SUFFIX, LibraryStore
 
@@ -484,7 +486,6 @@ def test_free_space_message_shows_sizes_in_gb(tmp_path):
     assert "GB needed" in message and "GB free" in message
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_export_makes_new_copy_and_json(tmp_path, source, make_recording):
     store = LibraryStore(tmp_path / "lib")
     stored = store.store(source, RID, WHEN, digest(source))
@@ -496,7 +497,6 @@ def test_export_makes_new_copy_and_json(tmp_path, source, make_recording):
     assert store.absolute_path(stored.library_path).exists()  # library untouched
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_export_refuses_to_overwrite(tmp_path, source, make_recording):
     store = LibraryStore(tmp_path / "lib")
     stored = store.store(source, RID, WHEN, digest(source))
@@ -507,7 +507,6 @@ def test_export_refuses_to_overwrite(tmp_path, source, make_recording):
         exporter.export_recording(recording, tmp_path / "out")
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_csv_has_header_and_one_row_per_recording(tmp_path, make_recording):
     csv_path = Exporter(LibraryStore(tmp_path)).export_csv(
         [make_recording(), make_recording(recording_id="SCN-20261201-143205-0002")],
@@ -516,3 +515,164 @@ def test_csv_has_header_and_one_row_per_recording(tmp_path, make_recording):
     lines = csv_path.read_text("utf-8").splitlines()
     assert lines[0].startswith("recording_id")
     assert len(lines) == 3
+
+
+# --- Extra F4 export tests -----------------------------------------------------------------
+
+
+@pytest.fixture
+def stored(tmp_path, source, make_recording):
+    """A recording really stored in a library, with a sidecar that has frame timing."""
+    store = LibraryStore(tmp_path / "lib")
+    result = store.store(source, RID, WHEN, digest(source))
+    recording = make_recording(
+        recording_id=RID,
+        original_filename=source.name,
+        library_path=result.library_path,
+        sha256=result.sha256,
+        file_size_bytes=result.size_bytes,
+    )
+    store.write_sidecar(recording, FrameTiming((1, 2), (5.5, 11.0)))
+    return store, recording
+
+
+def out_files(tmp_path):
+    out = tmp_path / "out"
+    return sorted(p.name for p in out.iterdir()) if out.exists() else []
+
+
+def test_export_json_has_details_and_frame_timing(tmp_path, stored):
+    store, recording = stored
+    exported = Exporter(store).export_recording(recording, tmp_path / "out")
+    assert exported.name == f"{RID}__30359.cine"
+    content = json.loads((tmp_path / "out" / f"{RID}.json").read_text("utf-8"))
+    assert content["recording_id"] == RID
+    assert content["sha256"] == recording.sha256
+    assert content["experiment"]["operator"] == "Test Operator"
+    assert content["frame_timing"] == {"frame_numbers": [1, 2], "time_from_trigger_us": [5.5, 11.0]}
+    assert out_files(tmp_path) == [f"{RID}.json", f"{RID}__30359.cine"]  # no .part left
+
+
+def test_export_reports_progress_and_creates_folder(tmp_path, stored):
+    store, recording = stored
+    calls = []
+    Exporter(store).export_recording(
+        recording, tmp_path / "out" / "new", progress=lambda *a: calls.append(a)
+    )
+    assert calls[0][2] == f"Exporting {RID}"
+    assert calls[-1][0] == calls[-1][1] == recording.file_size_bytes
+
+
+def test_export_refuses_if_only_the_json_exists(tmp_path, stored):
+    store, recording = stored
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / f"{RID}.json").write_text("mine", encoding="utf-8")
+    with pytest.raises(ExportError):
+        Exporter(store).export_recording(recording, tmp_path / "out")
+    assert out_files(tmp_path) == [f"{RID}.json"]
+    assert (tmp_path / "out" / f"{RID}.json").read_text("utf-8") == "mine"
+
+
+def test_export_missing_library_file_gives_plain_message(tmp_path, stored):
+    store, recording = stored
+    store.absolute_path(recording.library_path).unlink()
+    with pytest.raises(ExportError) as info:
+        Exporter(store).export_recording(recording, tmp_path / "out")
+    assert "missing from the library" in info.value.user_message
+
+
+def test_export_of_damaged_library_copy_is_refused(tmp_path, stored):
+    store, recording = stored
+    library_copy = store.absolute_path(recording.library_path)
+    data = bytearray(library_copy.read_bytes())
+    data[1000] ^= 0xFF  # flip one byte, as a failing drive might
+    library_copy.write_bytes(bytes(data))
+    with pytest.raises(IntegrityError):
+        Exporter(store).export_recording(recording, tmp_path / "out")
+    assert out_files(tmp_path) == []
+
+
+def test_export_cancel_part_way_leaves_nothing(tmp_path, stored):
+    store, recording = stored
+    cancel, progress, _ = cancel_after_first_chunk()
+    with pytest.raises(OperationCancelledError):
+        Exporter(store).export_recording(recording, tmp_path / "out", progress, cancel)
+    assert out_files(tmp_path) == []
+
+
+def test_export_failure_after_json_removes_it(tmp_path, stored, monkeypatch):
+    store, recording = stored
+
+    def move_fails(part, final):
+        raise StorageError(detail="simulated")
+
+    monkeypatch.setattr("scone.storage.export.rename_no_overwrite", move_fails)
+    with pytest.raises(ExportError):
+        Exporter(store).export_recording(recording, tmp_path / "out")
+    assert out_files(tmp_path) == []
+
+
+def test_export_into_the_library_is_refused(tmp_path, stored):
+    store, recording = stored
+    before = library_files(tmp_path)
+    with pytest.raises(ExportError) as info:
+        Exporter(store).export_recording(recording, tmp_path / "lib" / "exports")
+    assert "outside the SCONE library" in info.value.user_message
+    assert library_files(tmp_path) == before
+
+
+def test_export_with_damaged_sidecar_gives_export_error(tmp_path, stored):
+    store, recording = stored
+    store.sidecar_path(recording).write_text("{ broken", encoding="utf-8")
+    with pytest.raises(ExportError):
+        Exporter(store).export_recording(recording, tmp_path / "out")
+    assert out_files(tmp_path) == []
+
+
+def read_csv(path):
+    with path.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def test_csv_has_every_field_once_and_reads_back(tmp_path, make_recording):
+    recording = make_recording()
+    recording = dataclasses.replace(
+        recording,
+        experiment=dataclasses.replace(
+            recording.experiment, tags=("good run", "repeat"), notes='line 1, "quoted"\nline 2'
+        ),
+    )
+    path = Exporter(LibraryStore(tmp_path / "lib")).export_csv([recording], tmp_path / "r.csv")
+    rows = read_csv(path)
+    assert len(CSV_COLUMNS) == len(set(CSV_COLUMNS))  # no duplicate column names
+    assert list(rows[0]) == CSV_COLUMNS
+    row = rows[0]
+    assert row["recording_id"] == recording.recording_id
+    assert row["sha256"] == recording.sha256
+    assert row["status"] == recording.status.value
+    assert row["frame_rate_fps"] == "180000.0"
+    assert row["operator"] == "Test Operator"
+    assert row["tags"] == "good run;repeat"
+    assert row["notes"] == 'line 1, "quoted"\nline 2'  # commas, quotes, new lines survive
+    assert row["description"] == ""  # unknown (None) -> empty cell
+
+
+def test_csv_with_no_recordings_has_just_the_header(tmp_path):
+    path = Exporter(LibraryStore(tmp_path / "lib")).export_csv([], tmp_path / "r.csv")
+    assert path.read_text("utf-8").splitlines() == [",".join(CSV_COLUMNS)]
+
+
+def test_csv_refuses_to_overwrite(tmp_path, make_recording):
+    existing = tmp_path / "r.csv"
+    existing.write_text("precious", encoding="utf-8")
+    with pytest.raises(ExportError):
+        Exporter(LibraryStore(tmp_path / "lib")).export_csv([make_recording()], existing)
+    assert existing.read_text("utf-8") == "precious"
+
+
+def test_csv_in_missing_folder_gives_plain_message(tmp_path, make_recording):
+    with pytest.raises(ExportError) as info:
+        Exporter(LibraryStore(tmp_path / "lib")).export_csv(
+            [make_recording()], tmp_path / "no" / "such" / "r.csv"
+        )
+    assert "could not be created" in info.value.user_message
