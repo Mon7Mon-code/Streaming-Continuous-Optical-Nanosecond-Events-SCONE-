@@ -1,0 +1,36 @@
+# CODEOWNERS: GitHub asks these people to review PRs that touch the matching files.
+#
+# The shared files below are FROZEN after the skeleton commit: any change needs whole-team
+# review (see CONTRIBUTING.md).
+#
+# TODO before enabling: replace @SCONE-SKELETON-OWNER with the skeleton owner's real GitHub
+# username (and optionally add teammates), then remove the leading "# " from the rules below.
+# They are commented out because GitHub flags unknown usernames as errors.
+#
+# Shared contract
+# /src/scone/models.py              @SCONE-SKELETON-OWNER
+# /src/scone/fields.py              @SCONE-SKELETON-OWNER
+# /src/scone/errors.py              @SCONE-SKELETON-OWNER
+# /src/scone/interfaces.py          @SCONE-SKELETON-OWNER
+# /src/scone/progress.py            @SCONE-SKELETON-OWNER
+#
+# Shared orchestration and app shell
+# /src/scone/services/              @SCONE-SKELETON-OWNER
+# /src/scone/ui/main_window.py      @SCONE-SKELETON-OWNER
+# /src/scone/ui/workers.py          @SCONE-SKELETON-OWNER
+# /src/scone/app.py                 @SCONE-SKELETON-OWNER
+#
+# Build, CI and shared tests
+# /pyproject.toml                   @SCONE-SKELETON-OWNER
+# /.github/                         @SCONE-SKELETON-OWNER
+# /tests/conftest.py                @SCONE-SKELETON-OWNER
+# /tests/test_fakes_contract.py     @SCONE-SKELETON-OWNER
+#
+# Feature packages (add each owner's username when owners are decided)
+# /src/scone/importer/              @F1-OWNER
+# /src/scone/metadata/              @F2-OWNER
+# /src/scone/catalogue/             @F3-OWNER
+# /src/scone/storage/               @F4-OWNER
+# /src/scone/ui/import_tab.py       @F5-OWNER
+# /src/scone/ui/library_tab.py      @F5-OWNER
+# /src/scone/ui/experiment_form.py  @F5-OWNER

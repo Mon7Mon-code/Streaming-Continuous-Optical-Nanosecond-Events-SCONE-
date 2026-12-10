@@ -1,0 +1,110 @@
+"""F2 Camera metadata extraction: a cinereader adapter (US-05).
+
+Owner: TBD. See docs/FEATURES.md, section F2.
+
+Implements :class:`scone.interfaces.MetadataExtractor`.
+
+What was verified on 2026-12-01 (cinereader 1.4.3, Python 3.11, files another_test30359.cine
+and 30359.cine, read-only):
+
+* Public functions: ``read_metadata(cine_path)``, ``read_timestamps(metadata, cine_path)``,
+  ``read_time_from_trigger(metadata, cine_path)``, ``read(cine_path, start=0, count=-1)``,
+  ``read_image``, ``read_image_range``. NOTE: ``read_timestamps`` takes the METADATA object
+  first, then the path.
+* ``read_metadata`` reads only the headers (about 17 ms and about 32 kB peak memory for an
+  83 MB file). It never reads pixel data. Use it.
+* NEVER call ``read``, ``read_image`` or ``read_image_range`` here: they load frames into
+  memory (a full recording can be tens of GB).
+* ``import cinereader`` also imports numba, which is slow (about 1 s). Import it inside the
+  methods, not at module level, so the app starts quickly.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from scone.models import CameraMetadata, FrameTiming
+
+#: How each CameraMetadata field maps to a cinereader 1.4.3 MetaData attribute.
+#: "VERIFIED" = attribute exists and gave the expected value on both lab files.
+CINEREADER_FIELD_MAP: dict[str, tuple[str, str]] = {
+    # CameraMetadata field: (cinereader attribute, verification note)
+    "frame_rate_fps": ("FrameRate", "VERIFIED: 180000.0 on both files"),
+    "exposure_us": ("ExposureTime", "VERIFIED: ShutterNs/1000 -> 0.2 and 0.4 (microseconds)"),
+    "width_px": ("ImWidth", "VERIFIED: 256 and 512"),
+    "height_px": ("ImHeight", "VERIFIED: 256 and 384"),
+    "bit_depth": ("RealBPP", "VERIFIED: 12"),
+    "storage_bits_per_pixel": ("biBitCount", "VERIFIED: 16"),
+    "frames_saved": ("ImageCount", "VERIFIED: 254 and 213"),
+    "frames_recorded": ("TotalImageCount", "VERIFIED: 331753 and 191844"),
+    "first_frame_number": ("FirstImageNo", "VERIFIED: 279293 and 55217"),
+    "post_trigger_frames": ("PostTrigger", "VERIFIED: 327600 and 187200"),
+    "trigger_time_utc": (
+        "TriggerTime",
+        "VERIFIED: uint64; seconds since 1970 UTC = value >> 32, "
+        "fraction = (value & 0xFFFFFFFF) / 2**32. TriggerTime_displ is the same as UTC text, "
+        "e.g. '2026-02-06 18:15:19.519872'",
+    ),
+    "camera_serial": ("Serial", "VERIFIED: int 30359 -> store as text '30359'"),
+    "camera_model": ("CameraModel", "VERIFIED: 'Phantom TMX 6410'"),
+    "software_version": ("SoftwareVersion", "VERIFIED: int 806 / 804 -> store as text"),
+    "description": (
+        "(none)",
+        "NOT AVAILABLE: cinereader 1.4.3 skips the description field. Leave as None.",
+    ),
+}
+
+
+class CineMetadataExtractor:
+    """Reads camera settings from a .cine file without loading frames."""
+
+    def extract(self, path: Path) -> CameraMetadata:
+        """Read the camera settings of one file.
+
+        Use ``cinereader.read_metadata(str(path))`` and map attributes with
+        :data:`CINEREADER_FIELD_MAP`. A missing attribute becomes ``None`` (use
+        ``getattr(md, name, None)``); never invent a value. Convert TriggerTime to a
+        timezone-aware UTC datetime.
+
+        Args:
+            path: A file that F1 has already validated.
+
+        Returns:
+            CameraMetadata with every field that could be read.
+
+        Errors:
+            MetadataExtractionError (plain-language message, technical detail in ``detail``)
+            if the file cannot be parsed at all. Do not let cinereader exceptions escape.
+
+        Acceptance criteria:
+            the known values of both lab files are returned (see
+            tests/integration/test_sample_cine.py); missing attributes become None;
+            frame data is never loaded; the file is never modified.
+        """
+        raise NotImplementedError("F2: owner TBD")
+
+    def extract_frame_timing(self, path: Path) -> FrameTiming | None:
+        """Read per-frame times relative to the trigger (stored in the sidecar only).
+
+        VERIFIED cheap: ``read_timestamps`` reads only the tagged time block (about 10 ms and
+        under 100 kB for 213-254 frames; memory grows with frame COUNT, not frame size).
+
+        Suggested approach: ``md = cinereader.read_metadata(p)``;
+        ``times = cinereader.read_time_from_trigger(md, p)`` (microseconds, one per saved
+        frame); frame numbers are ``md.FirstImageNo + i``.
+
+        Known cinereader 1.4.3 limitations to handle or document:
+
+        * the times are built from seconds-within-the-minute, so they are wrong if frames and
+          trigger fall in different minutes;
+        * if the file has no time block (tag 1002), ``read_timestamps`` raises
+          UnboundLocalError.
+
+        Returns:
+            FrameTiming, or None if the file has no usable timestamps.
+
+        Errors:
+            MetadataExtractionError for unexpected failures. The import service turns this into
+            a warning and continues without timestamps.
+        """
+        raise NotImplementedError("F2: owner TBD")
