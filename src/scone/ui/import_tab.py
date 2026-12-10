@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QProgressBar,
     QPushButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -185,6 +186,15 @@ class ImportTab(QWidget):
         results_box = QGroupBox("Results")
         results_layout = QVBoxLayout(results_box)
         results_layout.addWidget(self.results_list)
+        self.view_library_button = QPushButton("View in Library")
+        self.view_library_button.setToolTip(
+            "Open the Library tab with the files you just imported."
+        )
+        self.view_library_button.hide()
+        self.view_library_button.clicked.connect(self.go_to_library)
+        results_layout.addWidget(self.view_library_button)
+        #: IDs of the recordings imported by the last import (for "View in Library").
+        self.last_imported_ids: list[str] = []
 
         left_layout = QVBoxLayout()
         left_layout.addWidget(queue_box, 3)
@@ -602,12 +612,38 @@ class ImportTab(QWidget):
         self.previews.pop(path, None)
         self.experiments.pop(path, None)
 
+    def go_to_library(self) -> None:
+        """Switch to the Library tab and select what was just imported."""
+        from scone.ui.library_tab import LibraryTab  # here to keep the two tabs independent
+
+        tabs = self.parentWidget()
+        while tabs is not None and not isinstance(tabs, QTabWidget):
+            tabs = tabs.parentWidget()
+        if tabs is None:
+            return
+        for index in range(tabs.count()):
+            page = tabs.widget(index)
+            if isinstance(page, LibraryTab):
+                page.reveal(self.last_imported_ids)
+                tabs.setCurrentWidget(page)
+                return
+
     def show_outcomes(self, outcomes: list[ImportOutcome]) -> None:
         """Show success (green) or failure (red) per file; never show a failure as success.
 
         Incomplete-details imports are flagged so the user knows to complete them.
         """
         incomplete = 0
+        imported_ids = [o.recording.recording_id for o in outcomes if o.success and o.recording]
+        if imported_ids:
+            self.last_imported_ids = imported_ids
+            count = len(imported_ids)
+            self.view_library_button.setText(
+                "View the imported file in Library"
+                if count == 1
+                else f"View the {count} imported files in Library"
+            )
+            self.view_library_button.show()
         for outcome in outcomes:
             if not outcome.success:
                 icon, colour = "✗", ERROR_COLOUR

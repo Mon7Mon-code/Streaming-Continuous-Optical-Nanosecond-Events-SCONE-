@@ -603,6 +603,8 @@ class LibraryTab(QWidget):
         self.details_dialog: RecordingDetailsDialog | None = None
         #: The recording shown in the details window.
         self.shown_recording: Recording | None = None
+        #: Recordings to select when the next search results arrive (see reveal).
+        self._reveal_ids: list[str] = []
         #: The running export of a recording, so it can be cancelled (None when idle).
         self._export_worker: Worker | None = None
 
@@ -735,6 +737,11 @@ class LibraryTab(QWidget):
         self._timer.stop()
         self.apply_search(SearchQuery())
 
+    def reveal(self, recording_ids: list[str]) -> None:
+        """Show every recording (filters cleared) and select the first of ``recording_ids``."""
+        self._reveal_ids = list(recording_ids)
+        self.clear_filters()
+
     def refresh(self) -> None:
         """Re-run the current search (e.g. after an import)."""
         self.apply_search(self.current_query)
@@ -778,7 +785,12 @@ class LibraryTab(QWidget):
                     )
                 self.table.setItem(row, column, item)
         self.table.setSortingEnabled(True)
-        if selected is not None:
+        revealed = [i for i in self._reveal_ids if i in self.recordings]
+        if revealed:
+            self._reveal_ids = []
+            self.select(revealed[0])
+            self.table.scrollToItem(self.table.currentItem())
+        elif selected is not None:
             self.select(selected.recording_id)
 
         incomplete_count = sum(r.status == RecordingStatus.DETAILS_INCOMPLETE for r in found)

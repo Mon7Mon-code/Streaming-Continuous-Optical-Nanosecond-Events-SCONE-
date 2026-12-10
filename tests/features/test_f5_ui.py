@@ -682,6 +682,23 @@ def test_library_columns_follow_the_field_list(window, qtbot):
     assert "SonoVue" in texts and "2026-02-06" in texts
 
 
+def test_view_in_library_after_import(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    assert not tab.view_library_button.isVisibleTo(tab)
+    tab.add_files([make_cine_file()])
+    _wait_until_ready(qtbot, tab, 1)
+    tab.start_queue()
+    qtbot.waitUntil(lambda: tab.view_library_button.isVisibleTo(tab), timeout=5000)
+    window.library_tab.search_box.setText("something that matches nothing")
+    tab.go_to_library()
+    assert window.tabs.currentWidget() is window.library_tab
+    library = window.library_tab
+    qtbot.waitUntil(lambda: library.selected_recording() is not None, timeout=5000)
+    assert library.selected_recording().recording_id == tab.last_imported_ids[0]
+    assert library.search_box.text() == "", "filters are cleared so the new file is visible"
+    window.workers.wait_for_done(5000)
+
+
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):
     window.import_tab.add_files([make_cine_file()])
     assert window.workers.active_count >= 1, "work must run through window.workers"
