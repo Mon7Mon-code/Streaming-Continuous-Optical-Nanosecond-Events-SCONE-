@@ -1,6 +1,6 @@
 """F2 Camera metadata extraction: a cinereader adapter (US-05).
 
-Owner: TBD. See docs/FEATURES.md, section F2.
+Owner: Ryan. See docs/FEATURES.md, section F2, and README.md in this folder.
 
 Implements :class:`scone.interfaces.MetadataExtractor`.
 

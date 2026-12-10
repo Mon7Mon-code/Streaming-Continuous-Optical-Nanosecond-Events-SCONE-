@@ -1,1 +1,1 @@
-"""F2 Camera metadata extraction. Owner: TBD."""
+"""F2 Camera metadata extraction. Owner: Ryan."""

@@ -1,6 +1,6 @@
 """F2 Camera metadata extraction: acceptance tests.
 
-Owner: TBD. Remove the skip mark from each test as you make it pass.
+Owner: Ryan.
 
 Unit tests should not need a real file: monkeypatch ``cinereader.read_metadata`` to return a
 simple object with the attributes you need (``types.SimpleNamespace``). The real-file checks
