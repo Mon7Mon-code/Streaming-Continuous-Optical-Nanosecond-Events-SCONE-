@@ -9,8 +9,8 @@ from __future__ import annotations
 import threading
 
 import pytest
-from PySide6.QtCore import QDate, QLocale, QPoint, Qt
-from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtCore import QDate, QLocale, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QGuiApplication
 from PySide6.QtWidgets import QScrollArea
 
 from scone.app import build_fake_backend
@@ -619,6 +619,37 @@ def test_removing_a_file_while_it_is_checked_is_safe(window, qtbot, make_cine_fi
     window.workers.wait_for_done(5000)
     qtbot.wait(50)
     assert tab.queue_list.count() == 0 and not tab.previews
+
+
+def _drop(widget, paths):
+    """Simulate dragging ``paths`` from File Explorer and dropping them on ``widget``."""
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+    point = QPointF(10, 10)
+    actions = Qt.DropAction.CopyAction
+    buttons, modifiers = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+    enter = QDragEnterEvent(point, actions, mime, buttons, modifiers)
+    widget.dragEnterEvent(enter)
+    accepted = enter.isAccepted()
+    widget.dropEvent(QDropEvent(point, actions, mime, buttons, modifiers))
+    return accepted
+
+
+def test_dropping_files_adds_them(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    files = [make_cine_file("a.cine"), make_cine_file("b.cine")]
+    assert _drop(tab, files)
+    _wait_until_ready(qtbot, tab, 2)
+    assert list(tab.previews) == files
+
+
+def test_dropping_a_folder_adds_the_cine_files_inside(window, qtbot, make_cine_file):
+    tab = window.import_tab
+    cine = make_cine_file("a.cine")
+    make_cine_file("notes.txt")  # same folder, not a recording
+    _drop(tab, [cine.parent])
+    _wait_until_ready(qtbot, tab, 1)
+    assert list(tab.previews) == [cine]
 
 
 def test_import_runs_in_background_worker(window, qtbot, make_cine_file):

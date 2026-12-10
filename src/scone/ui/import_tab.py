@@ -126,6 +126,11 @@ class ImportTab(QWidget):
         self.queue_list.currentItemChanged.connect(self._on_selection_changed)
 
         queue_box = QGroupBox("Files to import")
+        self.queue_box = queue_box
+        # Files (or a folder of files) can be dragged from File Explorer onto this tab.
+        self.setAcceptDrops(True)
+        self.drop_hint = QLabel("Tip: you can also drag .cine files or a folder here.")
+        self.drop_hint.setStyleSheet("color: gray;")
         queue_layout = QVBoxLayout(queue_box)
         self.remove_button = QPushButton("Remove from list")
         self.remove_button.setToolTip(
@@ -141,6 +146,7 @@ class ImportTab(QWidget):
         add_row.addWidget(self.add_button, 1)
         add_row.addWidget(self.remove_button)
         queue_layout.addLayout(add_row)
+        queue_layout.addWidget(self.drop_hint)
         queue_layout.addWidget(self.queue_list)
 
         # Importing: button, progress and Cancel.
@@ -205,6 +211,40 @@ class ImportTab(QWidget):
     # ----------------------------------------------------------------------------------
     # Adding and checking files
     # ----------------------------------------------------------------------------------
+
+    @staticmethod
+    def _dropped_paths(mime) -> list[Path]:
+        """Local files in a drag; a dropped folder gives the .cine files directly inside it."""
+        paths: list[Path] = []
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = Path(url.toLocalFile())
+            if path.is_dir():
+                paths.extend(sorted(p for p in path.iterdir() if p.suffix.lower() == ".cine"))
+            else:
+                paths.append(path)
+        return paths
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        if not self.importing and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self.queue_box.setStyleSheet("QGroupBox { border: 2px dashed #1b7a1b; }")
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        self.queue_box.setStyleSheet("")
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        self.queue_box.setStyleSheet("")
+        if self.importing:
+            return
+        paths = self._dropped_paths(event.mimeData())
+        if not paths:
+            self.show_status("No .cine files were found in what you dropped.", False)
+            return
+        event.acceptProposedAction()
+        self.add_files(paths)
 
     def _choose_files(self) -> None:
         """Open the file picker and queue whatever the user chose."""
