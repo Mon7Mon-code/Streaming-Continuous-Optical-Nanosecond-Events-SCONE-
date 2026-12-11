@@ -20,10 +20,12 @@ from PySide6.QtGui import (
     QGuiApplication,
     QKeySequence,
     QPainter,
+    QPalette,
     QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -36,6 +38,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -54,6 +59,7 @@ from scone.models import (
 )
 from scone.services import RecordService
 from scone.ui.experiment_form import (
+    ACCENT,
     CAMERA_ROWS,
     STATUS_ICONS,
     ExperimentForm,
@@ -297,6 +303,35 @@ class HintTableWidget(QTableWidget):
                 self.hint,
             )
             painter.end()
+
+
+SELECTED_TEXT_COLOUR = QColor("white")
+
+
+class WholeRowSelectionDelegate(QStyledItemDelegate):
+    """Paints the selected row in the accent colour across every cell.
+
+    Without this, Windows draws the selection very faintly, and the amber
+    "details missing" colour hides it completely, so only the focused cell
+    looked selected.
+    """
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        if not option.state & QStyle.StateFlag.State_Selected:
+            super().paint(painter, option, index)
+            return
+        painter.save()
+        painter.fillRect(option.rect, QColor(ACCENT))
+        painter.restore()
+        plain = QStyleOptionViewItem(option)
+        self.initStyleOption(plain, index)
+        plain.state &= ~(QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_HasFocus)
+        plain.backgroundBrush = QBrush(Qt.BrushStyle.NoBrush)
+        plain.palette.setColor(QPalette.ColorRole.Text, SELECTED_TEXT_COLOUR)
+        plain.palette.setColor(QPalette.ColorRole.WindowText, SELECTED_TEXT_COLOUR)
+        widget = option.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, plain, painter, widget)
 
 
 class RecordingDetailsDialog(QDialog):
@@ -609,6 +644,7 @@ class LibraryTab(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setItemDelegate(WholeRowSelectionDelegate(self.table))
         self.table.setAlternatingRowColors(False)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)

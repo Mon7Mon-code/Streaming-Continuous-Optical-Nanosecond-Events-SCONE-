@@ -18,7 +18,7 @@ from scone.config import AppConfig
 from scone.fields import EXPERIMENT_FIELDS, FieldKind
 from scone.models import IssueSeverity, RecordingStatus, SearchQuery
 from scone.ui import library_tab
-from scone.ui.experiment_form import INVALID_STYLE, PRIMARY_BUTTON_STYLE, ExperimentForm
+from scone.ui.experiment_form import ACCENT, INVALID_STYLE, PRIMARY_BUTTON_STYLE, ExperimentForm
 from scone.ui.import_tab import recent_values as ui_recent
 from scone.ui.library_tab import (
     COLUMNS,
@@ -346,6 +346,23 @@ def _select_library_row(qtbot, window, status):
     tab.table.selectRow(row)
     tab.open_selected()
     return tab, rows[row]
+
+
+def test_selected_row_is_highlighted_across_every_cell(window, qtbot):
+    tab = window.library_tab
+    window.tabs.setCurrentWidget(tab)
+    window.show()
+    tab.apply_search(SearchQuery())
+    rows = _library_rows(qtbot, window, 2)
+    # Pick the amber "details missing" row: its colour used to hide the selection.
+    row = next(i for i, r in enumerate(rows) if r.status == RecordingStatus.DETAILS_INCOMPLETE)
+    tab.table.selectRow(row)
+    image = tab.table.viewport().grab().toImage()
+    for column in range(tab.table.columnCount()):
+        rect = tab.table.visualRect(tab.table.model().index(row, column))
+        if rect.isEmpty() or not tab.table.viewport().rect().contains(rect.topLeft()):
+            continue
+        assert image.pixelColor(rect.left() + 1, rect.top() + 1).name() == ACCENT, column
 
 
 def test_selecting_a_recording_shows_its_details(window, qtbot):
