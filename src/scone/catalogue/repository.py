@@ -36,6 +36,62 @@ _INSERT_RECORDING_SQL = (
 _SELECT_RECORDING_SQL = f"SELECT {', '.join(_ALL_COLUMNS)} FROM recordings WHERE recording_id = ?"
 
 
+#: Recording columns searched by SearchQuery.text (tags are searched separately).
+_TEXT_SEARCH_COLUMNS = ("recording_id", "original_filename", "operator", "sample_type", "notes")
+
+# "This recording has a tag matching {condition}". EXISTS (not a JOIN) means a recording with
+# several matching tags is still returned only once.
+_HAS_TAG = "EXISTS (SELECT 1 FROM tags WHERE tags.recording_id = recordings.recording_id AND {})"
+
+
+def _scone_lower(value: object) -> object:
+    """SQL function ``scone_lower``: Python's ``str.lower`` (SQLite's LOWER() is ASCII-only).
+
+    Registered on the connection by :meth:`CatalogueRepository.initialise`, so "émilie" matches
+    "ÉMILIE" exactly as it does in the fake catalogue. NULL stays NULL.
+    """
+    return value.lower() if isinstance(value, str) else value
+
+
+def _search_conditions(query: SearchQuery) -> tuple[list[str], list[object]]:
+    """Turn a SearchQuery into SQL conditions (joined with AND) and their parameters.
+
+    Each condition is a fixed string written here; every user value goes into the parameter
+    list and reaches SQLite as a "?" placeholder, so search text can never change the SQL.
+    Numeric ranges (Stage 4) will append their conditions here too.
+    """
+    conditions: list[str] = []
+    parameters: list[object] = []
+
+    if query.text:
+        # instr() has no wildcards, so "%" and "_" in the search text match literally.
+        needle = query.text.lower()
+        matches = [f"instr(scone_lower({column}), ?) > 0" for column in _TEXT_SEARCH_COLUMNS]
+        matches.append(_HAS_TAG.format("instr(scone_lower(tags.tag), ?) > 0"))
+        conditions.append("(" + " OR ".join(matches) + ")")
+        parameters.extend([needle] * len(matches))
+    if query.operator:
+        conditions.append("scone_lower(operator) = ?")
+        parameters.append(query.operator.lower())
+    if query.sample_type:
+        conditions.append("scone_lower(sample_type) = ?")
+        parameters.append(query.sample_type.lower())
+    for tag in query.tags:
+        # Exact and case-sensitive, like the fake; one condition per tag means ALL must match.
+        conditions.append(_HAS_TAG.format("tags.tag = ?"))
+        parameters.append(tag)
+    if query.date_from is not None:
+        conditions.append("experiment_date >= ?")
+        parameters.append(query.date_from.isoformat())
+    if query.date_to is not None:
+        conditions.append("experiment_date <= ?")
+        parameters.append(query.date_to.isoformat())
+    if query.status is not None:
+        conditions.append("status = ?")
+        parameters.append(query.status.value)
+    return conditions, parameters
+
+
 def _recording_to_row(recording: Recording) -> tuple[object, ...]:
     """Flatten a Recording into column values, in ``_ALL_COLUMNS`` order.
 
@@ -130,6 +186,7 @@ class CatalogueRepository:
                         )
                     connection = sqlite3.connect(self.db_path, check_same_thread=False)
                     connection.execute("PRAGMA foreign_keys = ON")
+                    connection.create_function("scone_lower", 1, _scone_lower, deterministic=True)
                 create_schema(connection)
             except (sqlite3.Error, SconeError) as error:
                 # Never keep a half-initialised connection: close it so a later call starts
@@ -239,10 +296,37 @@ class CatalogueRepository:
         ``scone.fields.SEARCHABLE_NUMERIC_FIELDS`` (inclusive bounds, either may be None).
         Respect ``query.limit``.
 
+        Matching rules (from the SearchQuery docstring): ``text`` is a case-insensitive
+        substring of the ID, original file name, operator, sample type, notes or a tag, each
+        field checked on its own; ``operator`` and ``sample_type`` are exact, case-insensitive;
+        tags are exact and case-sensitive. Equal import times are ordered by ID, newest first.
+
+        Known differences from FakeCatalogue (the fake is left unchanged on purpose):
+
+        * the fake joins all text fields into one string, so a query such as "Aline SonoVue"
+          can match across two fields there, but not here;
+        * a negative ``limit`` makes the fake drop results; here it is an error.
+
         Errors:
-            ValueError if a NumericRange names a field that is not searchable.
+            ValueError if a NumericRange names a field that is not searchable, or if
+            ``query.limit`` is negative (SearchQuery does not define it, and SQLite would treat
+            it as "no limit").
         """
-        raise NotImplementedError("F3: owner TBD")
+        if query.limit < 0:
+            raise ValueError(f"Search limit must be 0 or more, got {query.limit}")
+        if query.ranges:
+            raise NotImplementedError("F3: numeric range search is not implemented yet")
+
+        conditions, parameters = _search_conditions(query)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        sql = (
+            f"SELECT recording_id FROM recordings {where} "
+            "ORDER BY imported_at_utc DESC, recording_id DESC LIMIT ?"
+        )
+        with self._open_connection("search the library") as connection:
+            found_ids = [row[0] for row in connection.execute(sql, [*parameters, query.limit])]
+            # Same reconstruction as get(), under the same lock, so results are identical.
+            return [_read_recording(connection, recording_id) for recording_id in found_ids]
 
     def update_experiment(
         self,

@@ -121,22 +121,18 @@ def ids(results):
     return [r.recording_id[-4:] for r in results]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_empty_query_returns_all_newest_first(repo, three):
     assert ids(repo.search(SearchQuery())) == ["0003", "0002", "0001"]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_search_by_operator_is_case_insensitive(repo, three):
     assert ids(repo.search(SearchQuery(operator="aline"))) == ["0003", "0001"]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_search_by_free_text(repo, three):
     assert ids(repo.search(SearchQuery(text="CHRIS"))) == ["0002"]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_search_requires_all_tags(repo, three):
     assert ids(repo.search(SearchQuery(tags=("good run", "repeat")))) == ["0003"]
 
@@ -153,13 +149,11 @@ def test_search_by_camera_setting(repo, three):
     assert len(repo.search(query)) == 3
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_search_by_date_range(repo, three):
     query = SearchQuery(date_from=date(2026, 2, 1), date_to=date(2026, 2, 28))
     assert ids(repo.search(query)) == ["0003", "0001"]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_search_by_status(repo, three):
     query = SearchQuery(status=RecordingStatus.DETAILS_INCOMPLETE)
     assert ids(repo.search(query)) == ["0003"]
@@ -171,7 +165,6 @@ def test_unknown_numeric_field_is_rejected(repo, three):
         repo.search(SearchQuery(ranges=(NumericRange("temperature", 0, 1),)))
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_search_text_is_not_sql_injection(repo, three):
     assert repo.search(SearchQuery(text="'; DROP TABLE recordings; --")) == []
     assert len(repo.search(SearchQuery())) == 3
@@ -408,3 +401,103 @@ def test_using_the_repository_before_initialise_gives_catalogue_error(tmp_path):
         repository.get("SCN-20261201-143205-0001")
     assert not isinstance(info.value, RecordNotFoundError)
     assert "not open" in info.value.user_message
+
+
+# ------------------------------------------------------------------ Stage 3: added tests
+# Search rules from the SearchQuery docstring (US-08, UR2) and injection/wildcard safety.
+
+
+@pytest.fixture
+def described(repo, make_recording):
+    recording = make_recording(
+        original_filename="bubble_run.cine",
+        experiment=ExperimentMetadata(
+            operator="Aline",
+            sample_type="Definity",
+            notes="cavitation seen",
+            tags=("inertial",),
+        ),
+    )
+    repo.add(recording)
+    return recording
+
+
+@pytest.mark.parametrize(
+    "text, found",
+    [
+        ("143205-0001", True),  # recording ID
+        ("BUBBLE_RUN", True),  # original file name
+        ("ALINE", True),  # operator
+        ("definity", True),  # sample type
+        ("Cavitation", True),  # notes
+        ("INERTIAL", True),  # tag
+        ("Phantom", False),  # camera model: not a text-search field
+        ("Aline Definity", False),  # spans two fields: each field is matched on its own
+    ],
+)
+def test_free_text_matches_each_listed_field_only(repo, described, text, found):
+    assert repo.search(SearchQuery(text=text)) == ([described] if found else [])
+
+
+def test_operator_and_sample_type_are_exact_not_substring(repo, described):
+    assert repo.search(SearchQuery(sample_type="DEFINITY")) == [described]
+    assert repo.search(SearchQuery(sample_type="Defin")) == []
+    assert repo.search(SearchQuery(operator="Alin")) == []
+
+
+def test_non_ascii_text_is_case_insensitive(repo, make_recording):
+    recording = make_recording(experiment=ExperimentMetadata(operator="ÉMILIE Müller"))
+    repo.add(recording)
+    assert repo.search(SearchQuery(operator="émilie müller")) == [recording]  # exact match
+    assert repo.search(SearchQuery(operator="émilie")) == []  # operator is not a substring
+    assert repo.search(SearchQuery(text="émilie")) == [recording]  # free text is
+
+
+def test_wildcard_characters_match_literally(repo, make_recording):
+    plain = make_recording(experiment=ExperimentMetadata(notes="ordinary run"))
+    repo.add(plain)
+    assert repo.search(SearchQuery(text="%")) == []
+    assert repo.search(SearchQuery(text="_")) == []  # "run01.cine" has no underscore
+    percent = make_recording(
+        recording_id="SCN-20261201-143205-0002",
+        sha256="b" * 64,
+        experiment=ExperimentMetadata(notes="100% done"),
+    )
+    repo.add(percent)
+    assert repo.search(SearchQuery(text="%")) == [percent]
+
+
+def test_recording_with_several_matching_tags_is_returned_once(repo, make_recording):
+    recording = make_recording(experiment=ExperimentMetadata(tags=("run 1", "run 2")))
+    repo.add(recording)
+    assert repo.search(SearchQuery(text="run 1")) == [recording]
+    assert repo.search(SearchQuery(text="run")) == [recording]
+
+
+def test_filters_are_combined_with_and(repo, three):
+    query = SearchQuery(
+        operator="aline",
+        status=RecordingStatus.DETAILS_INCOMPLETE,
+        date_from=date(2026, 2, 1),
+        date_to=date(2026, 2, 28),
+    )
+    assert ids(repo.search(query)) == ["0003"]
+    impossible = SearchQuery(operator="chris", status=RecordingStatus.DETAILS_INCOMPLETE)
+    assert repo.search(impossible) == []
+
+
+def test_search_results_equal_the_stored_recordings(repo, three):
+    assert repo.search(SearchQuery()) == list(reversed(three))
+
+
+def test_limit_returns_the_newest_and_rejects_negative_values(repo, three):
+    assert ids(repo.search(SearchQuery(limit=2))) == ["0003", "0002"]
+    assert repo.search(SearchQuery(limit=0)) == []
+    with pytest.raises(ValueError):
+        repo.search(SearchQuery(limit=-1))
+
+
+def test_equal_import_times_are_ordered_by_id(repo, make_recording):
+    for number in ("0001", "0003", "0002"):
+        repo.add(make_recording(recording_id=f"SCN-20261201-143205-{number}", sha256=number * 16))
+    assert ids(repo.search(SearchQuery())) == ["0003", "0002", "0001"]
