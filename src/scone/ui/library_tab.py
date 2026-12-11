@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, Qt, QTimer, QUrl
+from PySide6.QtCore import QModelIndex, QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -286,7 +286,11 @@ def confirm_discard(parent: QWidget) -> bool:
 
 
 class HintTableWidget(QTableWidget):
-    """A table that shows a grey hint in its middle while it has no rows."""
+    """A table that shows a grey hint in its middle while it has no rows.
+
+    A selected row can be unselected by pressing Esc, by clicking the empty space
+    below the rows, or by Ctrl+clicking it.
+    """
 
     def __init__(self, rows: int, columns: int, hint: str, parent: QWidget | None = None) -> None:
         super().__init__(rows, columns, parent)
@@ -303,6 +307,22 @@ class HintTableWidget(QTableWidget):
                 self.hint,
             )
             painter.end()
+
+    def clear_choice(self) -> None:
+        self.clearSelection()
+        self.setCurrentIndex(QModelIndex())
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        if not self.indexAt(event.position().toPoint()).isValid():
+            self.clear_choice()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        if event.key() == Qt.Key.Key_Escape and self.selectedItems():
+            self.clear_choice()
+            return
+        super().keyPressEvent(event)
 
 
 SELECTED_TEXT_COLOUR = QColor("white")

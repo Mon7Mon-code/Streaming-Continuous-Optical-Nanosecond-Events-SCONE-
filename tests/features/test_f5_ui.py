@@ -365,6 +365,43 @@ def test_selected_row_is_highlighted_across_every_cell(window, qtbot):
         assert image.pixelColor(rect.left() + 1, rect.top() + 1).name() == ACCENT, column
 
 
+def test_a_selected_row_can_be_unselected(window, qtbot):
+    tab = window.library_tab
+    window.tabs.setCurrentWidget(tab)
+    window.show()
+    tab.apply_search(SearchQuery())
+    _library_rows(qtbot, window, 2)
+    table = tab.table
+
+    def cell_centre(row):
+        return table.visualRect(table.model().index(row, 0)).center()
+
+    # Esc clears the selection.
+    table.selectRow(0)
+    assert tab.details_button.isEnabled()
+    qtbot.keyClick(table, Qt.Key.Key_Escape)
+    assert not table.selectedItems()
+    assert not tab.details_button.isEnabled()
+
+    # Clicking the empty space below the rows clears it too.
+    table.selectRow(0)
+    empty = table.viewport().rect().bottomLeft() + QPoint(5, -5)
+    assert not table.indexAt(empty).isValid()
+    qtbot.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=empty)
+    assert not table.selectedItems()
+
+    # Ctrl+click on the selected row unselects it.
+    qtbot.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=cell_centre(1))
+    assert table.selectedItems()
+    qtbot.mouseClick(
+        table.viewport(),
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.ControlModifier,
+        cell_centre(1),
+    )
+    assert not table.selectedItems()
+
+
 def test_selecting_a_recording_shows_its_details(window, qtbot):
     tab, recording = _select_library_row(qtbot, window, RecordingStatus.STORED)
     assert tab.shown_recording == recording
