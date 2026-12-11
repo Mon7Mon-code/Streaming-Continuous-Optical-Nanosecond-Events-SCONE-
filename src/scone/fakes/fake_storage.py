@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from scone.errors import ExportError, InsufficientSpaceError, StorageError
 from scone.models import FrameTiming, Recording, StoredFile, build_sidecar
 from scone.progress import CancelToken, ProgressCallback, check_cancelled, report
+from scone.storage.export import CSV_COLUMNS, csv_row
 
 
 class FakeLibraryStorage:
@@ -127,9 +128,9 @@ class FakeExporter:
     def export_csv(self, recordings: Sequence[Recording], csv_path: Path) -> Path:
         if csv_path.exists():
             raise ExportError(f"{csv_path.name} already exists.")
+        # Same columns and formatting as the real Exporter, so the UI shows the same file.
         with csv_path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["recording_id", "library_path", "sha256", "status"])
-            for r in recordings:
-                writer.writerow([r.recording_id, r.library_path, r.sha256, r.status.value])
+            writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
+            writer.writeheader()
+            writer.writerows(csv_row(r) for r in recordings)
         return csv_path
