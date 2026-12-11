@@ -22,6 +22,7 @@ from scone.catalogue.schema import (
     SCHEMA_VERSION,
 )
 from scone.errors import CatalogueError, DuplicateRecordingError, RecordNotFoundError
+from scone.fakes import FakeCatalogue
 from scone.fields import SEARCHABLE_NUMERIC_FIELDS
 from scone.models import (
     CameraMetadata,
@@ -169,7 +170,6 @@ def test_search_text_is_not_sql_injection(repo, three):
     assert len(repo.search(SearchQuery())) == 3
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_update_experiment_changes_only_details(repo, make_recording, incomplete_experiment):
     original = make_recording()
     repo.add(original)
@@ -187,7 +187,6 @@ def test_update_experiment_changes_only_details(repo, make_recording, incomplete
     assert repo.get(original.recording_id) == updated
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_distinct_values_for_autocomplete(repo, three):
     assert repo.distinct_values("operator") == ["Aline", "Chris"]
     assert repo.distinct_values("tags") == ["good run", "repeat"]
@@ -613,3 +612,125 @@ def test_nan_range_bounds_are_rejected(tmp_path, repo, three, bounds):
         repo.search(query)
     with pytest.raises(ValueError, match="NaN"):  # checked even before the database is opened
         CatalogueRepository(tmp_path / "never-opened.db").search(query)
+
+
+# ------------------------------------------------------------------ Stage 5: added tests
+# Editing details (US-11) and autocomplete values (US-02): atomicity, immutability, security.
+
+LATER = datetime(2026, 12, 5, tzinfo=UTC)
+
+
+def test_failed_update_rolls_back_and_keeps_the_original(repo, make_recording):
+    # A None tag passes replace() and to_dict, then breaks the tags table's NOT NULL rule.
+    # The tag insert runs AFTER the row UPDATE and the old tags' DELETE, so this tests rollback.
+    original = make_recording()
+    repo.add(original)
+    broken = ExperimentMetadata(operator="Someone Else", tags=("ok", None))
+
+    with pytest.raises(CatalogueError) as info:
+        repo.update_experiment(original.recording_id, broken, RecordingStatus.STORED, LATER)
+    assert "tags.tag" in info.value.detail  # the failure came from the tag insert
+    assert repo.get(original.recording_id) == original  # details, status, time and tags intact
+
+
+def test_update_preserves_recording_information_and_other_records(repo, three, make_recording):
+    target, *others = three[2], three[0], three[1]
+    new_details = ExperimentMetadata(operator="Polina", pressure_kpa=250.0, tags=("fixed",))
+    updated = repo.update_experiment(
+        target.recording_id, new_details, RecordingStatus.STORED, LATER
+    )
+
+    assert (updated.experiment, updated.status, updated.updated_at_utc) == (
+        new_details,
+        RecordingStatus.STORED,
+        LATER,
+    )
+    # Everything else (ID, file name, paths, size, checksum, import time, camera) is unchanged.
+    restored = dataclasses.replace(
+        updated,
+        experiment=target.experiment,
+        status=target.status,
+        updated_at_utc=target.updated_at_utc,
+    )
+    assert restored == target
+    assert repo.get(target.recording_id) == updated
+    for other in others:
+        assert repo.get(other.recording_id) == other
+    assert repo.search(SearchQuery(status=RecordingStatus.DETAILS_INCOMPLETE)) == []
+
+
+def test_update_replaces_tags_and_keeps_their_order(repo, make_recording):
+    original = make_recording(experiment=ExperimentMetadata(tags=("a", "b", "c")))
+    repo.add(original)
+    new_details = ExperimentMetadata(tags=("c", "x", "a"))
+    repo.update_experiment(
+        original.recording_id, new_details, RecordingStatus.DETAILS_INCOMPLETE, LATER
+    )
+
+    assert repo.get(original.recording_id).experiment.tags == ("c", "x", "a")
+    assert repo.search(SearchQuery(tags=("b",))) == []  # old tag really gone
+    assert repo.distinct_values("tags") == ["a", "c", "x"]
+
+
+def test_update_of_unknown_id_raises_not_found_and_creates_nothing(repo, complete_experiment):
+    with pytest.raises(RecordNotFoundError):
+        repo.update_experiment(
+            "SCN-20000101-000000-dead", complete_experiment, RecordingStatus.STORED, LATER
+        )
+    assert repo.search(SearchQuery()) == []
+
+
+def test_update_with_a_time_without_timezone_is_rejected_and_changes_nothing(
+    repo, make_recording, incomplete_experiment
+):
+    original = make_recording()
+    repo.add(original)
+    naive = datetime(2026, 12, 5)  # no tzinfo: would make the stored record unreadable
+    with pytest.raises(ValueError):
+        repo.update_experiment(
+            original.recording_id, incomplete_experiment, RecordingStatus.STORED, naive
+        )
+    assert repo.get(original.recording_id) == original
+
+
+def test_distinct_values_match_the_fake_catalogue(repo, make_recording):
+    # F5 is built against the fake, so autocomplete must give the same lists.
+    details = [
+        ExperimentMetadata(operator="Aline", sample_type="SonoVue", tags=("good run",)),
+        ExperimentMetadata(operator="aline", sample_type="sonovue", tags=("repeat", "good run")),
+        ExperimentMetadata(operator="Zoë", sample_type="Definity", tags=("Zoë's",)),
+        ExperimentMetadata(operator="Émilie", sample_type=None, tags=()),
+        ExperimentMetadata(operator=None, sample_type="", tags=("ab", "Ab")),
+        ExperimentMetadata(operator="", sample_type="SonoVue", tags=("good run",)),
+    ]
+    fake = FakeCatalogue()
+    for number, experiment in enumerate(details, start=1):
+        recording = make_recording(
+            recording_id=f"SCN-20261201-143205-{number:04d}",
+            sha256=f"{number:064d}",
+            experiment=experiment,
+        )
+        repo.add(recording)
+        fake.add(recording)
+
+    for field_name in ("operator", "sample_type", "tags"):
+        assert repo.distinct_values(field_name) == fake.distinct_values(field_name), field_name
+    assert repo.distinct_values("operator") == ["Aline", "Zoë", "aline", "Émilie"]
+
+
+def test_distinct_values_leave_out_empty_tags(repo, make_recording):
+    # Documented difference: the spec says "non-empty"; the fake would list "".
+    repo.add(make_recording(experiment=ExperimentMetadata(tags=("", "good run"))))
+    assert repo.distinct_values("tags") == ["good run"]
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ["notes", "sha256", "", "Operator", "operator; DROP TABLE recordings; --"],
+)
+def test_distinct_values_reject_unsupported_names_even_when_empty(tmp_path, repo, field_name):
+    with pytest.raises(ValueError):
+        repo.distinct_values(field_name)  # repo is empty, unlike the fake this still raises
+    with pytest.raises(ValueError):  # checked even before the database is opened
+        CatalogueRepository(tmp_path / "never-opened.db").distinct_values(field_name)
+    assert repo.search(SearchQuery()) == []  # the table still exists and works

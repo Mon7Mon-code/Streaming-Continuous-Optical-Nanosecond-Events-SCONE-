@@ -8,6 +8,7 @@ module and parameterised queries (never build SQL with f-strings from user input
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import sqlite3
 import threading
@@ -36,6 +37,30 @@ _INSERT_RECORDING_SQL = (
     f"VALUES ({', '.join('?' for _ in _ALL_COLUMNS)})"
 )
 _SELECT_RECORDING_SQL = f"SELECT {', '.join(_ALL_COLUMNS)} FROM recordings WHERE recording_id = ?"
+_INSERT_TAG_SQL = "INSERT INTO tags (recording_id, position, tag) VALUES (?, ?, ?)"
+
+#: The only columns update_experiment() may change (US-11). The ID, checksum, paths, import
+#: time, file size and camera settings are deliberately not in this list.
+_EDITABLE_COLUMNS = EXPERIMENT_COLUMNS + ("status", "updated_at_utc")
+_UPDATE_DETAILS_SQL = (
+    f"UPDATE recordings SET {', '.join(f'{name} = ?' for name in _EDITABLE_COLUMNS)} "
+    "WHERE recording_id = ?"
+)
+
+#: distinct_values(): one fixed query per supported field, so the field name itself never
+#: becomes part of the SQL. NULL and empty values are left out; ORDER BY compares text by
+#: code point, the same order as Python's sorted() in the fake.
+_DISTINCT_VALUES_SQL = {
+    "operator": (
+        "SELECT DISTINCT operator FROM recordings "
+        "WHERE operator IS NOT NULL AND operator <> '' ORDER BY operator"
+    ),
+    "sample_type": (
+        "SELECT DISTINCT sample_type FROM recordings "
+        "WHERE sample_type IS NOT NULL AND sample_type <> '' ORDER BY sample_type"
+    ),
+    "tags": "SELECT DISTINCT tag FROM tags WHERE tag <> '' ORDER BY tag",
+}
 
 
 #: Recording columns searched by SearchQuery.text (tags are searched separately).
@@ -146,6 +171,23 @@ def _read_recording(connection: sqlite3.Connection, recording_id: str) -> Record
     data["experiment"] = {name: values[name] for name in EXPERIMENT_COLUMNS}
     data["experiment"]["tags"] = tags
     return Recording.from_dict(data)
+
+
+def _insert_tags(connection: sqlite3.Connection, recording: Recording) -> None:
+    """Insert a recording's tags with their position, so their order is kept."""
+    connection.executemany(
+        _INSERT_TAG_SQL,
+        [
+            (recording.recording_id, position, tag)
+            for position, tag in enumerate(recording.experiment.tags)
+        ],
+    )
+
+
+def _not_found_error(recording_id: str) -> RecordNotFoundError:
+    return RecordNotFoundError(
+        f"Recording {recording_id} could not be found in the library.", detail=recording_id
+    )
 
 
 @contextmanager
@@ -276,13 +318,7 @@ class CatalogueRepository:
                 # A plain INSERT never replaces a row; the PRIMARY KEY and UNIQUE constraints
                 # are the final guard.
                 connection.execute(_INSERT_RECORDING_SQL, _recording_to_row(recording))
-                connection.executemany(
-                    "INSERT INTO tags (recording_id, position, tag) VALUES (?, ?, ?)",
-                    [
-                        (recording.recording_id, position, tag)
-                        for position, tag in enumerate(recording.experiment.tags)
-                    ],
-                )
+                _insert_tags(connection, recording)
 
     def get(self, recording_id: str) -> Recording:
         """Return one recording.
@@ -293,10 +329,7 @@ class CatalogueRepository:
         with self._open_connection("read the recording") as connection:
             recording = _read_recording(connection, recording_id)
         if recording is None:
-            raise RecordNotFoundError(
-                f"Recording {recording_id} could not be found in the library.",
-                detail=recording_id,
-            )
+            raise _not_found_error(recording_id)
         return recording
 
     def find_by_checksum(self, sha256: str) -> Recording | None:
@@ -362,9 +395,30 @@ class CatalogueRepository:
             The updated recording.
 
         Errors:
-            RecordNotFoundError; CatalogueError.
+            RecordNotFoundError; CatalogueError. ValueError if ``updated_at_utc`` has no
+            timezone (the same check Recording makes); nothing is changed.
         """
-        raise NotImplementedError("F3: owner TBD")
+        with self._open_connection("save the experiment details") as connection:
+            with _write_transaction(connection):
+                current = _read_recording(connection, recording_id)
+                if current is None:
+                    raise _not_found_error(recording_id)
+                # Build the new record first, exactly as the fake does: replace() re-runs
+                # Recording's own checks (e.g. timezone-aware times) before anything is written.
+                updated = dataclasses.replace(
+                    current, experiment=experiment, status=status, updated_at_utc=updated_at_utc
+                )
+                values = dict(zip(_ALL_COLUMNS, _recording_to_row(updated), strict=True))
+                connection.execute(
+                    _UPDATE_DETAILS_SQL,
+                    [*(values[name] for name in _EDITABLE_COLUMNS), recording_id],
+                )
+                connection.execute("DELETE FROM tags WHERE recording_id = ?", (recording_id,))
+                _insert_tags(connection, updated)
+                # Read back BEFORE the commit: if the stored row could not be turned back into
+                # a Recording, the whole update is rolled back instead of being saved.
+                stored = _read_recording(connection, recording_id)
+        return stored
 
     def distinct_values(self, field_name: str) -> list[str]:
         """Sorted distinct non-empty values of a text field, for autocomplete.
@@ -372,9 +426,13 @@ class CatalogueRepository:
         Supported ``field_name`` values: "operator", "sample_type", "tags".
 
         Errors:
-            ValueError for any other field name.
+            ValueError for any other field name (checked before the database is used).
         """
-        raise NotImplementedError("F3: owner TBD")
+        sql = _DISTINCT_VALUES_SQL.get(field_name)
+        if sql is None:
+            raise ValueError(f"No autocomplete for {field_name!r}")
+        with self._open_connection("list the known values") as connection:
+            return [value for (value,) in connection.execute(sql)]
 
     def close(self) -> None:
         """Close the database connection. Safe to call more than once."""
