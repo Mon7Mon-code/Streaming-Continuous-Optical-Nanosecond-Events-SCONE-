@@ -7,6 +7,7 @@ database file; ``make_recording`` comes from tests/conftest.py.
 from __future__ import annotations
 
 import dataclasses
+import math
 import sqlite3
 import threading
 from datetime import UTC, date, datetime
@@ -21,6 +22,7 @@ from scone.catalogue.schema import (
     SCHEMA_VERSION,
 )
 from scone.errors import CatalogueError, DuplicateRecordingError, RecordNotFoundError
+from scone.fields import SEARCHABLE_NUMERIC_FIELDS
 from scone.models import (
     CameraMetadata,
     ExperimentMetadata,
@@ -137,13 +139,11 @@ def test_search_requires_all_tags(repo, three):
     assert ids(repo.search(SearchQuery(tags=("good run", "repeat")))) == ["0003"]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_search_by_numeric_range_inclusive(repo, three):
     query = SearchQuery(ranges=(NumericRange("pressure_kpa", minimum=100, maximum=400),))
     assert ids(repo.search(query)) == ["0002", "0001"]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_search_by_camera_setting(repo, three):
     query = SearchQuery(ranges=(NumericRange("frame_rate_fps", minimum=100_000),))
     assert len(repo.search(query)) == 3
@@ -159,7 +159,6 @@ def test_search_by_status(repo, three):
     assert ids(repo.search(query)) == ["0003"]
 
 
-@pytest.mark.skip(reason=SKIP)
 def test_unknown_numeric_field_is_rejected(repo, three):
     with pytest.raises(ValueError):
         repo.search(SearchQuery(ranges=(NumericRange("temperature", 0, 1),)))
@@ -501,3 +500,116 @@ def test_equal_import_times_are_ordered_by_id(repo, make_recording):
     for number in ("0001", "0003", "0002"):
         repo.add(make_recording(recording_id=f"SCN-20261201-143205-{number}", sha256=number * 16))
     assert ids(repo.search(SearchQuery())) == ["0003", "0002", "0001"]
+
+
+# ------------------------------------------------------------------ Stage 4: added tests
+# Numeric ranges (US-08): every searchable field, inclusive bounds, NULL/zero, AND, whitelist.
+
+
+def _stored_value(recording, field_name):
+    """Where SEARCHABLE_NUMERIC_FIELDS says each field lives (experiment, camera, recording)."""
+    for source in (recording.experiment, recording.camera, recording):
+        if hasattr(source, field_name):
+            return getattr(source, field_name)
+    raise AssertionError(field_name)
+
+
+def test_every_searchable_numeric_field_is_a_catalogue_column():
+    columns = set(RECORDING_COLUMNS + CAMERA_COLUMNS + EXPERIMENT_COLUMNS)
+    assert set(SEARCHABLE_NUMERIC_FIELDS) <= columns
+
+
+@pytest.mark.parametrize("field_name", sorted(SEARCHABLE_NUMERIC_FIELDS))
+def test_each_searchable_field_has_inclusive_bounds(repo, make_recording, field_name):
+    recording = make_recording()
+    repo.add(recording)
+    value = _stored_value(recording, field_name)
+    assert value is not None
+
+    def search(**bounds):
+        return repo.search(SearchQuery(ranges=(NumericRange(field_name, **bounds),)))
+
+    assert search(minimum=value, maximum=value) == [recording]  # both bounds inclusive
+    assert search(minimum=value) == [recording]  # minimum only
+    assert search(maximum=value) == [recording]  # maximum only
+    assert search(minimum=value + 1) == []
+    assert search(maximum=value - 1) == []
+
+
+def test_zero_is_a_real_bound_and_unknown_values_never_match(repo, make_recording):
+    zero = make_recording(experiment=ExperimentMetadata(pressure_kpa=0.0))
+    unknown = make_recording(
+        recording_id="SCN-20261201-143205-0002",
+        sha256="b" * 64,
+        experiment=ExperimentMetadata(pressure_kpa=None),
+    )
+    positive = make_recording(
+        recording_id="SCN-20261201-143205-0003",
+        sha256="c" * 64,
+        experiment=ExperimentMetadata(pressure_kpa=50.0),
+    )
+    for recording in (zero, unknown, positive):
+        repo.add(recording)
+
+    def search(**bounds):
+        return repo.search(SearchQuery(ranges=(NumericRange("pressure_kpa", **bounds),)))
+
+    assert search(maximum=0) == [zero]  # a 0 bound is applied, not ignored
+    assert search(minimum=0) == [positive, zero]
+    assert search(minimum=0, maximum=0) == [zero]
+    assert search() == [positive, zero]  # no bounds: "has a known value", as in the fake
+
+
+def test_ranges_combine_with_each_other_and_with_other_filters(repo, three):
+    at_least_100_kpa = NumericRange("pressure_kpa", minimum=100)
+    fast_camera = NumericRange("frame_rate_fps", minimum=100_000)
+    query = SearchQuery(operator="aline", ranges=(at_least_100_kpa, fast_camera))
+    assert ids(repo.search(query)) == ["0001"]
+
+    same_field_twice = (at_least_100_kpa, NumericRange("pressure_kpa", maximum=200))
+    assert ids(repo.search(SearchQuery(ranges=same_field_twice))) == ["0001"]
+
+    impossible = (at_least_100_kpa, NumericRange("pressure_kpa", maximum=50))
+    assert repo.search(SearchQuery(ranges=impossible)) == []
+
+
+def test_ranges_keep_newest_first_order_and_limit(repo, three):
+    query = SearchQuery(ranges=(NumericRange("pressure_kpa", minimum=0),), limit=1)
+    assert ids(repo.search(query)) == ["0002"]
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "storage_bits_per_pixel",  # a real column, but not listed as searchable
+        "sha256",
+        "pressure_kpa IS NOT NULL OR 1=1 --",
+        "pressure_kpa; DROP TABLE recordings; --",
+    ],
+)
+def test_range_fields_outside_the_whitelist_are_rejected_before_any_sql(
+    tmp_path, repo, three, field_name
+):
+    query = SearchQuery(ranges=(NumericRange(field_name, 0, 1),))
+    with pytest.raises(ValueError):
+        repo.search(query)
+    assert len(repo.search(SearchQuery())) == 3  # nothing was changed
+    with pytest.raises(ValueError):  # checked even before the database is opened
+        CatalogueRepository(tmp_path / "never-opened.db").search(query)
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {"minimum": math.nan},
+        {"maximum": math.nan},
+        {"minimum": math.nan, "maximum": 400},
+        {"minimum": 100, "maximum": math.nan},
+    ],
+)
+def test_nan_range_bounds_are_rejected(tmp_path, repo, three, bounds):
+    query = SearchQuery(ranges=(NumericRange("pressure_kpa", **bounds),))
+    with pytest.raises(ValueError, match="NaN"):
+        repo.search(query)
+    with pytest.raises(ValueError, match="NaN"):  # checked even before the database is opened
+        CatalogueRepository(tmp_path / "never-opened.db").search(query)

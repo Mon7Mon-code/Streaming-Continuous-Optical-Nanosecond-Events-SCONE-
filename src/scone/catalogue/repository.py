@@ -8,6 +8,7 @@ module and parameterised queries (never build SQL with f-strings from user input
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -22,6 +23,7 @@ from scone.catalogue.schema import (
     create_schema,
 )
 from scone.errors import CatalogueError, DuplicateRecordingError, RecordNotFoundError, SconeError
+from scone.fields import SEARCHABLE_NUMERIC_FIELDS
 from scone.models import ExperimentMetadata, Recording, RecordingStatus, SearchQuery
 
 #: Every column of the recordings table, in the order used for INSERT and SELECT.
@@ -58,7 +60,7 @@ def _search_conditions(query: SearchQuery) -> tuple[list[str], list[object]]:
 
     Each condition is a fixed string written here; every user value goes into the parameter
     list and reaches SQLite as a "?" placeholder, so search text can never change the SQL.
-    Numeric ranges (Stage 4) will append their conditions here too.
+    Range fields are checked against SEARCHABLE_NUMERIC_FIELDS before any SQL is built.
     """
     conditions: list[str] = []
     parameters: list[object] = []
@@ -89,6 +91,25 @@ def _search_conditions(query: SearchQuery) -> tuple[list[str], list[object]]:
     if query.status is not None:
         conditions.append("status = ?")
         parameters.append(query.status.value)
+    for numeric_range in query.ranges:
+        # Whitelist first: only a name listed in fields.py (each one a column of the
+        # recordings table) is ever written into the SQL. The bounds are "?" parameters.
+        if numeric_range.field not in SEARCHABLE_NUMERIC_FIELDS:
+            raise ValueError(f"Cannot search on {numeric_range.field!r}")
+        # NumericRange accepts NaN, but SQLite would store it as NULL and match nothing.
+        for bound in (numeric_range.minimum, numeric_range.maximum):
+            if bound is not None and math.isnan(bound):
+                raise ValueError(f"{numeric_range.field}: a range bound cannot be NaN")
+        column = numeric_range.field
+        # An unknown value (NULL) never matches a range, even an open-ended one (as in the fake).
+        conditions.append(f"{column} IS NOT NULL")
+        # "is not None", not truthiness: 0 is a real bound (0 kPa is a real pressure).
+        if numeric_range.minimum is not None:
+            conditions.append(f"{column} >= ?")
+            parameters.append(numeric_range.minimum)
+        if numeric_range.maximum is not None:
+            conditions.append(f"{column} <= ?")
+            parameters.append(numeric_range.maximum)
     return conditions, parameters
 
 
@@ -308,15 +329,12 @@ class CatalogueRepository:
         * a negative ``limit`` makes the fake drop results; here it is an error.
 
         Errors:
-            ValueError if a NumericRange names a field that is not searchable, or if
-            ``query.limit`` is negative (SearchQuery does not define it, and SQLite would treat
-            it as "no limit").
+            ValueError if a NumericRange names a field that is not searchable or has a NaN
+            bound, or if ``query.limit`` is negative (SearchQuery does not define it, and
+            SQLite would treat it as "no limit").
         """
         if query.limit < 0:
             raise ValueError(f"Search limit must be 0 or more, got {query.limit}")
-        if query.ranges:
-            raise NotImplementedError("F3: numeric range search is not implemented yet")
-
         conditions, parameters = _search_conditions(query)
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         sql = (
