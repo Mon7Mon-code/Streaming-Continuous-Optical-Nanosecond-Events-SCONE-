@@ -1,6 +1,6 @@
 """F2 Camera metadata extraction: a cinereader adapter (US-05).
 
-Owner: TBD. See docs/FEATURES.md, section F2.
+Owner: Ryan. See docs/FEATURES.md, section F2, and README.md in this folder.
 
 Implements :class:`scone.interfaces.MetadataExtractor`.
 
@@ -21,8 +21,11 @@ and 30359.cine, read-only):
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from scone.errors import MetadataExtractionError
 from scone.models import CameraMetadata, FrameTiming
 
 #: How each CameraMetadata field maps to a cinereader 1.4.3 MetaData attribute.
@@ -81,7 +84,13 @@ class CineMetadataExtractor:
             tests/integration/test_sample_cine.py); missing attributes become None;
             frame data is never loaded; the file is never modified.
         """
-        raise NotImplementedError("F2: owner TBD")
+        import cinereader
+
+        try:
+            md = cinereader.read_metadata(str(path))
+            return _camera_metadata_from(md)
+        except Exception as error:
+            raise MetadataExtractionError(detail=f"{path.name}: {error!r}") from error
 
     def extract_frame_timing(self, path: Path) -> FrameTiming | None:
         """Read per-frame times relative to the trigger (stored in the sidecar only).
@@ -93,12 +102,13 @@ class CineMetadataExtractor:
         ``times = cinereader.read_time_from_trigger(md, p)`` (microseconds, one per saved
         frame); frame numbers are ``md.FirstImageNo + i``.
 
-        Known cinereader 1.4.3 limitations to handle or document:
+        Known cinereader 1.4.3 limitations, and how they are handled:
 
-        * the times are built from seconds-within-the-minute, so they are wrong if frames and
-          trigger fall in different minutes;
+        * the times are built from seconds-within-the-minute, so they are off by a whole
+          number of minutes if frames and trigger fall in different minutes. Corrected here
+          with :func:`_correct_minute_wrap`;
         * if the file has no time block (tag 1002), ``read_timestamps`` raises
-          UnboundLocalError.
+          UnboundLocalError. Returned as None.
 
         Returns:
             FrameTiming, or None if the file has no usable timestamps.
@@ -107,4 +117,104 @@ class CineMetadataExtractor:
             MetadataExtractionError for unexpected failures. The import service turns this into
             a warning and continues without timestamps.
         """
-        raise NotImplementedError("F2: owner TBD")
+        import cinereader
+
+        try:
+            md = cinereader.read_metadata(str(path))
+            try:
+                times = cinereader.read_time_from_trigger(md, str(path))
+            except UnboundLocalError:
+                return None  # no time block (tag 1002) in this file
+            first = int(md.FirstImageNo)
+            frame_numbers = tuple(first + i for i in range(len(times)))
+            times_us = _correct_minute_wrap(
+                frame_numbers, [float(t) for t in times], _as_float(getattr(md, "FrameRate", None))
+            )
+            return FrameTiming(frame_numbers=frame_numbers, time_from_trigger_us=tuple(times_us))
+        except Exception as error:
+            raise MetadataExtractionError(
+                user_message="The frame times could not be read from this file.",
+                detail=f"{path.name}: {error!r}",
+            ) from error
+
+
+def _camera_metadata_from(md: Any) -> CameraMetadata:
+    """Map a cinereader MetaData object to CameraMetadata (see CINEREADER_FIELD_MAP)."""
+
+    def attr(field: str) -> Any:
+        return getattr(md, CINEREADER_FIELD_MAP[field][0], None)
+
+    return CameraMetadata(
+        frame_rate_fps=_as_float(attr("frame_rate_fps")),
+        exposure_us=_as_float(attr("exposure_us")),
+        width_px=_as_int(attr("width_px")),
+        height_px=_as_int(attr("height_px")),
+        bit_depth=_as_int(attr("bit_depth")),
+        storage_bits_per_pixel=_as_int(attr("storage_bits_per_pixel")),
+        frames_saved=_as_int(attr("frames_saved")),
+        frames_recorded=_as_int(attr("frames_recorded")),
+        first_frame_number=_as_int(attr("first_frame_number")),
+        post_trigger_frames=_as_int(attr("post_trigger_frames")),
+        trigger_time_utc=_decode_trigger_time(attr("trigger_time_utc")),
+        camera_serial=_as_text(attr("camera_serial")),
+        camera_model=_as_text(attr("camera_model")),
+        software_version=_as_text(attr("software_version")),
+        description=None,
+    )
+
+
+_MINUTE_US = 60_000_000.0
+
+
+def _correct_minute_wrap(
+    frame_numbers: tuple[int, ...], times_us: list[float], frame_rate_fps: float | None
+) -> list[float]:
+    """Undo cinereader's whole-minute errors in times from the trigger.
+
+    cinereader subtracts the trigger's seconds-within-the-minute from each frame's
+    seconds-within-the-minute, so a frame in a different minute from the trigger is off by
+    an exact multiple of 60 s. The frame number tells us roughly when the frame should be
+    (frame_number / frame_rate after the trigger), so we add back the whole number of
+    minutes closest to the difference. This is correct as long as the camera clock and the
+    frame counter agree to within 30 s. Without a usable frame rate the times are returned
+    unchanged.
+    """
+    if not frame_rate_fps or frame_rate_fps <= 0:
+        return times_us
+    corrected = []
+    for number, time_us in zip(frame_numbers, times_us, strict=True):
+        expected_us = number / frame_rate_fps * 1e6
+        minutes = round((expected_us - time_us) / _MINUTE_US)
+        corrected.append(time_us + minutes * _MINUTE_US)
+    return corrected
+
+
+def _as_int(value: Any) -> int | None:
+    return None if value is None else int(value)
+
+
+def _as_float(value: Any) -> float | None:
+    return None if value is None else float(value)
+
+
+def _as_text(value: Any) -> str | None:
+    """Return the value as stripped text; an unknown or empty value becomes None."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _decode_trigger_time(value: Any) -> datetime | None:
+    """Decode a Phantom TIME64 value to timezone-aware UTC.
+
+    The high 32 bits are whole seconds since 1970 (UTC); the low 32 bits are a binary
+    fraction of a second. A missing or zero value means "unknown" and gives None.
+    Do not use ``TriggerTime_displ``: cinereader 1.4.3 drops leading zeros from its
+    microseconds (36.057993 s is shown as "36.57993").
+    """
+    if not value:
+        return None
+    raw = int(value)
+    seconds = (raw >> 32) + (raw & 0xFFFFFFFF) / 2**32
+    return datetime.fromtimestamp(seconds, tz=UTC)
