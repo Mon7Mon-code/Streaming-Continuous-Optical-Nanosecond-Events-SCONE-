@@ -37,6 +37,7 @@ from scone.models import (
     ValidationResult,
 )
 from scone.services import ImportOutcome, ImportPreview, ImportService
+from scone.ui.auto_import import AutoImportPanel
 from scone.ui.experiment_form import ExperimentForm, make_primary, with_status_icons
 from scone.ui.workers import Worker, WorkerRunner
 
@@ -212,6 +213,8 @@ class ImportTab(QWidget):
         add_row.addWidget(self.add_button, 1)
         add_row.addWidget(self.remove_button)
         queue_layout.addLayout(add_row)
+        self.auto_import = AutoImportPanel(self)  # F6: import everything in a watched folder
+        queue_layout.addWidget(self.auto_import)
         queue_layout.addWidget(self.queue_list)
 
         # Importing: button, progress and Cancel.
