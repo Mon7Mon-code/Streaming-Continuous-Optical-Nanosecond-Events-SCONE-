@@ -94,7 +94,12 @@ class CineValidator:
 
         Errors:
             Never raises for a bad file: every problem becomes a ValidationIssue with a
-            plain-language message. Only OperationCancelledError propagates.
+            plain-language message. Two errors propagate:
+
+            * OperationCancelledError, when ``cancel`` is set.
+            * Any error raised by ``find_by_checksum`` (normally F3's CatalogueError when the
+              library database cannot be used). It is passed on unchanged, not caught here,
+              so the caller (ImportService) can report it as a database problem.
         """
         path = Path(path)
         check_cancelled(cancel)

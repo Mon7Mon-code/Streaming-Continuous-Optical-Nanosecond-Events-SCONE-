@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from scone.errors import (
+    CatalogueError,
     DuplicateRecordingError,
     InsufficientSpaceError,
     IntegrityError,
@@ -117,6 +118,8 @@ def _issue_from_error(error: SconeError) -> ValidationIssue:
         code = IssueCode.CANCELLED
     elif isinstance(error, DuplicateRecordingError):
         code = IssueCode.DUPLICATE
+    elif isinstance(error, CatalogueError):
+        code = IssueCode.CATALOGUE
     elif isinstance(error, InsufficientSpaceError):
         code = IssueCode.NO_SPACE
     elif isinstance(error, IntegrityError):
