@@ -139,6 +139,50 @@ def build_fake_backend(config: AppConfig) -> Backend:
     )
 
 
+def missing_library_folders(config: AppConfig) -> list[Path]:
+    """The library folder and the database's folder (if elsewhere) that do not exist yet."""
+    folders = dict.fromkeys([config.library_root, config.db_path.parent])
+    return [folder for folder in folders if not folder.is_dir()]
+
+
+def create_library_folders(folders: list[Path]) -> str | None:
+    """Create ``folders``. Returns a plain-language error message, or None on success."""
+    for folder in folders:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            return (
+                f"SCONE could not create the folder {folder} ({error.strerror or error}). "
+                "Check the library location in the SCONE settings, or create the folder "
+                "yourself, then start SCONE again."
+            )
+    return None
+
+
+def offer_to_create_library(config: AppConfig) -> None:
+    """On a fresh install the library folder does not exist yet: ask before creating it.
+
+    Nothing is created unless the user answers Yes (starting SCONE must not create files on
+    its own). On No, start as before: the status bar explains the folder is missing.
+    """
+    from PySide6.QtWidgets import QMessageBox
+
+    missing = missing_library_folders(config)
+    if not missing:
+        return
+    listed = "\n".join(str(folder) for folder in missing)
+    answer = QMessageBox.question(
+        None,
+        "SCONE",
+        f"The SCONE library folder does not exist yet:\n{listed}\n\nCreate it now?",
+    )
+    if answer != QMessageBox.StandardButton.Yes:
+        return
+    error = create_library_folders(missing)
+    if error:
+        QMessageBox.critical(None, "SCONE", error)
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="scone", description="SCONE recording manager")
     parser.add_argument(
@@ -177,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
         QMessageBox.critical(None, "SCONE", error.user_message)
         return 1
 
+    if not args.fake_backend:
+        offer_to_create_library(config)
     backend = build_fake_backend(config) if args.fake_backend else build_real_backend(config)
     window = MainWindow(
         config, backend.import_service, backend.record_service, backend_label=backend.label

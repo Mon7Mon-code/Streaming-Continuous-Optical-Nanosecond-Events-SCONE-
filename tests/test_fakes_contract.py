@@ -7,6 +7,7 @@ interface -- that needs team review (see CONTRIBUTING.md).
 from __future__ import annotations
 
 import inspect
+import math
 from pathlib import Path
 
 import pytest
@@ -68,3 +69,20 @@ def test_id_factories_take_one_datetime():
 
     assert _parameter_names(new_recording_id) == ["now_utc"]
     assert _parameter_names(SequentialIdFactory.__call__) == ["now_utc"]
+
+
+@pytest.mark.parametrize("bound", ["minimum", "maximum"])
+def test_both_catalogues_reject_a_nan_range_bound(tmp_path, make_recording, bound):
+    from scone.fakes import FakeCatalogue
+    from scone.models import NumericRange, SearchQuery
+
+    real = CatalogueRepository(tmp_path / "scone.db")
+    real.initialise()
+    query = SearchQuery(ranges=(NumericRange("pressure_kpa", **{bound: math.nan}),))
+    try:
+        for catalogue in (real, FakeCatalogue()):
+            catalogue.add(make_recording())
+            with pytest.raises(ValueError, match="NaN"):
+                catalogue.search(query)
+    finally:
+        real.close()

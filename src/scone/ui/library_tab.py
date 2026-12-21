@@ -7,6 +7,7 @@ The constructor signature is used by main_window.py and must not change.
 
 from __future__ import annotations
 
+import math
 import sys
 from collections.abc import Callable
 from datetime import datetime
@@ -211,9 +212,15 @@ def _local(when) -> str:
 
 
 def _parse_bound(text: str) -> float | None:
-    """Empty -> None; "1,5" or "1.5" -> 1.5. Raises ValueError for anything else."""
+    """Empty -> None; "1,5" or "1.5" -> 1.5. Raises ValueError for anything else, including
+    "nan" and "inf" (float() accepts them, but they are not usable range limits)."""
     text = text.strip()
-    return float(text.replace(",", ".")) if text else None
+    if not text:
+        return None
+    value = float(text.replace(",", "."))
+    if not math.isfinite(value):
+        raise ValueError(f"{text!r} is not a finite number")
+    return value
 
 
 def ask_export_folder(parent: QWidget) -> Path | None:

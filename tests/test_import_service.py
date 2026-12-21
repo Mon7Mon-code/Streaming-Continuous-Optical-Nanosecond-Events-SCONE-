@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 
-from scone.errors import StorageError
+from scone.errors import CatalogueError, StorageError
 from scone.fakes import (
     FakeCatalogue,
     FakeLibraryStorage,
@@ -204,6 +204,7 @@ def test_catalogue_failure_after_copy_keeps_recovery_information(
 
     assert not outcome.success
     assert "NOT complete" in outcome.message
+    assert outcome.issues[-1].code == IssueCode.CATALOGUE
     assert outcome.recovery_path is not None
     assert str(outcome.recovery_path) in outcome.message
     (sidecar,) = storage.sidecars.values()
@@ -218,6 +219,39 @@ def test_sidecar_failure_is_not_success(tmp_path, make_cine_file, complete_exper
     outcome = service.import_file(make_cine_file(), complete_experiment)
     assert not outcome.success
     assert catalogue.records == {}
+    assert outcome.issues[-1].code == IssueCode.STORAGE
+
+
+class UnreadableCatalogue(FakeCatalogue):
+    """The duplicate lookup fails after ``works_for`` successful calls (database trouble)."""
+
+    def __init__(self, works_for: int = 0) -> None:
+        super().__init__()
+        self.works_for = works_for
+
+    def find_by_checksum(self, sha256):
+        if self.works_for <= 0:
+            raise CatalogueError("The library database could not be read.")
+        self.works_for -= 1
+        return super().find_by_checksum(sha256)
+
+
+def test_database_error_while_checking_is_a_catalogue_issue(tmp_path, make_cine_file):
+    service = build_service(root=tmp_path, catalogue=UnreadableCatalogue())
+    preview = service.prepare(make_cine_file())
+    assert not preview.can_import
+    assert [i.code for i in preview.issues] == [IssueCode.CATALOGUE]
+
+
+def test_database_error_in_duplicate_recheck_is_a_catalogue_issue(
+    tmp_path, make_cine_file, complete_experiment
+):
+    service = build_service(root=tmp_path, catalogue=UnreadableCatalogue(works_for=1))
+    preview = service.prepare(make_cine_file())
+    assert preview.can_import
+    outcome = service.commit(preview, complete_experiment)
+    assert not outcome.success
+    assert outcome.issues[-1].code == IssueCode.CATALOGUE
 
 
 class ExplodingValidator(FakeValidator):
