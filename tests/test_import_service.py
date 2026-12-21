@@ -204,6 +204,7 @@ def test_catalogue_failure_after_copy_keeps_recovery_information(
 
     assert not outcome.success
     assert "NOT complete" in outcome.message
+    assert outcome.issues[-1].code == IssueCode.CATALOGUE
     assert outcome.recovery_path is not None
     assert str(outcome.recovery_path) in outcome.message
     (sidecar,) = storage.sidecars.values()
@@ -218,6 +219,7 @@ def test_sidecar_failure_is_not_success(tmp_path, make_cine_file, complete_exper
     outcome = service.import_file(make_cine_file(), complete_experiment)
     assert not outcome.success
     assert catalogue.records == {}
+    assert outcome.issues[-1].code == IssueCode.STORAGE
 
 
 class UnreadableCatalogue(FakeCatalogue):
