@@ -13,7 +13,7 @@ from PySide6.QtCore import QDate, QLocale, QMimeData, QPoint, QPointF, QSettings
 from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QGuiApplication
 from PySide6.QtWidgets import QScrollArea
 
-from scone.app import build_fake_backend
+from scone.app import build_fake_backend, build_real_backend
 from scone.config import AppConfig
 from scone.fields import EXPERIMENT_FIELDS, FieldKind
 from scone.models import IssueSeverity, RecordingStatus, SearchQuery
@@ -313,8 +313,35 @@ def test_library_filters_build_the_query(window, qtbot):
     query = tab.build_query()
     assert query.text == "sono"
     assert query.status == RecordingStatus.DETAILS_INCOMPLETE
+    # Not just equal: the real catalogue needs the enum, not the plain str Qt hands back.
+    assert type(query.status) is RecordingStatus
     assert query.ranges[0].field == "pressure_kpa"
     assert (query.ranges[0].minimum, query.ranges[0].maximum) == (100.0, 1000.5)
+
+
+def test_status_filter_works_with_the_real_catalogue(qtbot, tmp_path, make_recording):
+    library = tmp_path / "lib"
+    library.mkdir()
+    config = AppConfig(library, library / "scone.db")
+    backend = build_real_backend(config)
+    catalogue = backend.record_service.catalogue
+    catalogue.add(make_recording())
+    catalogue.add(
+        make_recording(
+            recording_id="SCN-20261201-143205-0002",
+            sha256="b" * 64,
+            status=RecordingStatus.DETAILS_INCOMPLETE,
+        )
+    )
+    main = MainWindow(config, backend.import_service, backend.record_service, backend.label)
+    qtbot.addWidget(main)
+    tab = main.library_tab
+    tab.status_combo.setCurrentIndex(tab.status_combo.findData(RecordingStatus.STORED))
+    tab._search_from_filters()
+    (recording,) = _library_rows(qtbot, main, 1)
+    assert recording.status == RecordingStatus.STORED
+    assert "search failed" not in main.status_label.text()
+    catalogue.close()
 
 
 def test_library_bad_range_gives_a_message_not_a_crash(window, qtbot):

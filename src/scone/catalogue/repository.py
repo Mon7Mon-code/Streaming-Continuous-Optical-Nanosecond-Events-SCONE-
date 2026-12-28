@@ -115,7 +115,8 @@ def _search_conditions(query: SearchQuery) -> tuple[list[str], list[object]]:
         parameters.append(query.date_to.isoformat())
     if query.status is not None:
         conditions.append("status = ?")
-        parameters.append(query.status.value)
+        # RecordingStatus(...) also accepts the plain string a UI widget may hand back.
+        parameters.append(RecordingStatus(query.status).value)
     for numeric_range in query.ranges:
         # Whitelist first: only a name listed in fields.py (each one a column of the
         # recordings table) is ever written into the SQL. The bounds are "?" parameters.
