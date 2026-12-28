@@ -1107,6 +1107,7 @@ class LibraryTab(QWidget):
             dialog.show_message(message, True)
         self.show_status(message, True)
         self.refresh()
+        self._load_choices()  # an edit may add a new operator or sample name
 
     def _on_save_failed(self, recording_id: str, message: str) -> None:
         dialog = self.details_dialog

@@ -7,6 +7,7 @@ the fakes (``build_fake_backend``) so these tests need no real feature.
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 
 import pytest
 from PySide6.QtCore import QDate, QLocale, QMimeData, QPoint, QPointF, QSettings, Qt, QUrl
@@ -554,6 +555,19 @@ def test_completing_missing_details_saves_them(window, qtbot, complete_experimen
     assert "complete" in dialog.message_label.text()
     assert tab.shown_recording == saved
     assert dialog.detail_labels["experiment.operator"].text() == complete_experiment.operator
+    window.workers.wait_for_done(5000)
+
+
+def test_edited_names_appear_in_the_filter_drop_downs(window, qtbot, complete_experiment):
+    tab, recording = _select_library_row(qtbot, window, RecordingStatus.DETAILS_INCOMPLETE)
+    window.workers.wait_for_done(5000)
+    assert tab.operator_combo.findText("New Operator") == -1
+    tab.edit_details(recording)
+    edited = replace(complete_experiment, operator="New Operator", sample_type="New Sample")
+    tab.details_dialog.form.set_experiment(edited)
+    tab.save_edits()
+    qtbot.waitUntil(lambda: tab.operator_combo.findText("New Operator") >= 0, timeout=5000)
+    qtbot.waitUntil(lambda: tab.sample_combo.findText("New Sample") >= 0, timeout=5000)
     window.workers.wait_for_done(5000)
 
 
