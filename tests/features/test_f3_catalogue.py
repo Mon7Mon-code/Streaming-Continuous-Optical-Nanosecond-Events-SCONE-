@@ -160,6 +160,12 @@ def test_search_by_status(repo, three):
     assert ids(repo.search(query)) == ["0003"]
 
 
+def test_search_by_status_accepts_the_plain_string(repo, three):
+    # A Qt combo box hands a StrEnum back as a plain str; that must not crash the search.
+    query = SearchQuery(status="details_incomplete")
+    assert ids(repo.search(query)) == ["0003"]
+
+
 def test_unknown_numeric_field_is_rejected(repo, three):
     with pytest.raises(ValueError):
         repo.search(SearchQuery(ranges=(NumericRange("temperature", 0, 1),)))

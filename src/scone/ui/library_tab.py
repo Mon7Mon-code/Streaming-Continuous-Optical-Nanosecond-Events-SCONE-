@@ -805,6 +805,10 @@ class LibraryTab(QWidget):
         date_from, date_to = self.date_from.value(), self.date_to.value()
         if date_from is not None and date_to is not None and date_from > date_to:
             raise ValueError("The 'from' date is after the 'to' date.")
+        # Qt hands a StrEnum item's data back as a plain str ("stored"), so turn it back
+        # into a RecordingStatus; the real catalogue needs the enum.
+        status_data = self.status_combo.currentData()
+        status = RecordingStatus(status_data) if status_data is not None else None
         return SearchQuery(
             text=self.search_box.text().strip() or None,
             operator=self.operator_combo.currentText().strip() or None,
@@ -812,7 +816,7 @@ class LibraryTab(QWidget):
             tags=tags,
             date_from=date_from,
             date_to=date_to,
-            status=self.status_combo.currentData(),
+            status=status,
             ranges=ranges,
         )
 
@@ -1103,6 +1107,7 @@ class LibraryTab(QWidget):
             dialog.show_message(message, True)
         self.show_status(message, True)
         self.refresh()
+        self._load_choices()  # an edit may add a new operator or sample name
 
     def _on_save_failed(self, recording_id: str, message: str) -> None:
         dialog = self.details_dialog
