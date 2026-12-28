@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 
 import scone.importer.validator as validator_module
-from scone.errors import OperationCancelledError
+from scone.errors import CatalogueError, OperationCancelledError
 from scone.importer.ids import new_recording_id
 from scone.importer.validator import CineValidator
 from scone.models import RECORDING_ID_PATTERN, IssueCode
@@ -190,6 +190,15 @@ def test_cancel_stops_validation(cine):
     token.cancel()
     with pytest.raises(OperationCancelledError):
         CineValidator().validate(cine, no_duplicates, cancel=token)
+
+
+def test_duplicate_lookup_errors_are_passed_on(cine):
+    # A database problem is not a problem with the file: F1 must not hide it as an issue.
+    def broken_lookup(_sha256: str) -> None:
+        raise CatalogueError("The library database could not be read.")
+
+    with pytest.raises(CatalogueError):
+        CineValidator().validate(cine, broken_lookup)
 
 
 def test_new_id_matches_pattern_and_uses_utc():

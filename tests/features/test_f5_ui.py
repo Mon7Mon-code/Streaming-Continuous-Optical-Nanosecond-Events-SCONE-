@@ -328,6 +328,17 @@ def test_library_bad_range_gives_a_message_not_a_crash(window, qtbot):
     assert "minimum is larger" in window.status_label.text()
 
 
+@pytest.mark.parametrize("text", ["nan", "NaN", "inf", "-inf", "infinity"])
+def test_library_non_finite_range_limit_is_rejected(window, qtbot, text):
+    tab = window.library_tab
+    tab.range_field.setCurrentIndex(tab.range_field.findData("pressure_kpa"))
+    tab.range_min.setText(text)
+    with pytest.raises(ValueError, match="range limits must be numbers"):
+        tab.build_query()
+    tab._search_from_filters()
+    assert "range limits must be numbers" in window.status_label.text()
+
+
 def test_library_typing_searches_automatically(window, qtbot):
     tab = window.library_tab
     tab.apply_search(SearchQuery())

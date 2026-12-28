@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from scone.errors import (
+    CatalogueError,
     DuplicateRecordingError,
     InsufficientSpaceError,
     IntegrityError,
@@ -117,6 +118,8 @@ def _issue_from_error(error: SconeError) -> ValidationIssue:
         code = IssueCode.CANCELLED
     elif isinstance(error, DuplicateRecordingError):
         code = IssueCode.DUPLICATE
+    elif isinstance(error, CatalogueError):
+        code = IssueCode.CATALOGUE
     elif isinstance(error, InsufficientSpaceError):
         code = IssueCode.NO_SPACE
     elif isinstance(error, IntegrityError):
@@ -337,9 +340,8 @@ class ImportService:
             self.catalogue.add(recording)
         except Exception as error:  # includes SconeError
             if isinstance(error, SconeError):
-                issues.append(
-                    ValidationIssue(IssueCode.CATALOGUE, error.user_message, detail=error.detail)
-                )
+                # By error type: F4's sidecar -> STORAGE, F3's catalogue -> CATALOGUE/DUPLICATE.
+                issues.append(_issue_from_error(error))
             else:
                 issues.append(_unexpected_issue(f"saving the record for {path.name}", error))
             recovery_path = self._mark_failed(recording, preview.frame_timing)

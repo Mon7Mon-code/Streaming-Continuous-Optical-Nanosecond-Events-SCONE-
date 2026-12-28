@@ -7,6 +7,7 @@ before the real catalogue exists.
 from __future__ import annotations
 
 import dataclasses
+import math
 from datetime import datetime
 
 from scone.errors import CatalogueError, DuplicateRecordingError, RecordNotFoundError
@@ -100,6 +101,11 @@ class FakeCatalogue:
         return None
 
     def search(self, query: SearchQuery) -> list[Recording]:
+        # Same rule as the real catalogue: a NaN bound is an error, not "match everything".
+        for numeric_range in query.ranges:
+            for bound in (numeric_range.minimum, numeric_range.maximum):
+                if bound is not None and math.isnan(bound):
+                    raise ValueError(f"{numeric_range.field}: a range bound cannot be NaN")
         found = [r for r in self.records.values() if _matches(r, query)]
         found.sort(key=lambda r: r.imported_at_utc, reverse=True)
         return found[: query.limit]

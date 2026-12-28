@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from scone.app import build_fake_backend, build_real_backend, parse_args
+from scone.app import (
+    build_fake_backend,
+    build_real_backend,
+    create_library_folders,
+    main,
+    missing_library_folders,
+    parse_args,
+)
 from scone.config import AppConfig
 from scone.errors import StorageError
 from scone.ui.main_window import MainWindow
@@ -118,3 +125,76 @@ def test_worker_can_be_cancelled(qtbot):
 
     runner.start(work, on_cancelled=lambda: cancelled.append(True))
     qtbot.waitUntil(lambda: cancelled == [True], timeout=5000)
+
+
+# ------------------------------------------------------------- fresh install (bug 1)
+
+
+def test_missing_library_folders_lists_library_and_separate_database_folder(tmp_path):
+    same = AppConfig(tmp_path / "lib", tmp_path / "lib" / "scone.db")
+    assert missing_library_folders(same) == [tmp_path / "lib"]
+    apart = AppConfig(tmp_path / "lib", tmp_path / "db" / "scone.db")
+    assert missing_library_folders(apart) == [tmp_path / "lib", tmp_path / "db"]
+
+
+def test_created_library_folder_lets_the_real_backend_start_cleanly(config):
+    assert create_library_folders(missing_library_folders(config)) is None
+    backend = build_real_backend(config)
+    assert backend.startup_message is None
+    assert config.db_path.exists()
+
+
+def test_folder_that_cannot_be_created_gives_a_message(tmp_path):
+    blocker = tmp_path / "a-file"
+    blocker.write_text("not a folder")
+    message = create_library_folders([blocker / "lib"])
+    assert message is not None and "could not create" in message
+
+
+@pytest.fixture
+def main_without_event_loop(qtbot, monkeypatch):
+    """Run scone.app.main() with the given answer to "Create it now?", without blocking."""
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    monkeypatch.setattr(QApplication, "exec", lambda self: 0)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: None)
+    monkeypatch.setattr("scone.ui.main_window.MainWindow.show", lambda self: None)
+
+    def run(root, answer):
+        asked = []
+
+        def question(*args):
+            asked.append(args)
+            return answer
+
+        monkeypatch.setattr(QMessageBox, "question", question)
+        assert main(["--library-root", str(root)]) == 0
+        return asked
+
+    return run
+
+
+def test_first_start_creates_the_library_when_the_user_agrees(tmp_path, main_without_event_loop):
+    from PySide6.QtWidgets import QMessageBox
+
+    root = tmp_path / "SCONElibrary"
+    asked = main_without_event_loop(root, QMessageBox.StandardButton.Yes)
+    assert len(asked) == 1
+    assert root.is_dir()
+
+
+def test_first_start_creates_nothing_when_the_user_declines(tmp_path, main_without_event_loop):
+    from PySide6.QtWidgets import QMessageBox
+
+    root = tmp_path / "SCONElibrary"
+    asked = main_without_event_loop(root, QMessageBox.StandardButton.No)
+    assert len(asked) == 1
+    assert not root.exists(), "declining must not create files"
+
+
+def test_existing_library_is_not_asked_about(tmp_path, main_without_event_loop):
+    from PySide6.QtWidgets import QMessageBox
+
+    root = tmp_path / "SCONElibrary"
+    root.mkdir()
+    assert main_without_event_loop(root, QMessageBox.StandardButton.No) == []
